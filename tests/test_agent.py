@@ -66,7 +66,7 @@ def test_fizzbuzz_task_end_to_end(tmp_path):
     task = load_task(ROOT / "tasks" / "001-fizzbuzz")
     model = ScriptedModel([FIZZBUZZ, "```bash\npython3 fizzbuzz.py 15\n```", "```bash\nsubmit\n```"])
     with LocalSandbox() as sb:
-        traj = run_task(task, model, sb, runs_dir=tmp_path)
+        traj = run_task(task, model, sb, runs_dir=tmp_path, protocol="text")
     assert traj["check"]["passed"], traj["check"]
     saved = json.loads(Path(traj["path"]).read_text())
     assert saved["exit_status"] == "submitted" and saved["steps"] == 3
@@ -76,7 +76,7 @@ def test_fizzbuzz_task_end_to_end(tmp_path):
 def test_check_fails_when_agent_does_nothing(tmp_path):
     task = load_task(ROOT / "tasks" / "001-fizzbuzz")
     with LocalSandbox() as sb:
-        traj = run_task(task, ScriptedModel(["```bash\nsubmit\n```"]), sb, runs_dir=tmp_path)
+        traj = run_task(task, ScriptedModel(["```bash\nsubmit\n```"]), sb, runs_dir=tmp_path, protocol="text")
     assert not traj["check"]["passed"]
 
 
@@ -88,7 +88,7 @@ class DyingSandbox(LocalSandbox):
 def test_sandbox_crash_still_saves_trajectory(tmp_path):
     task = load_task(ROOT / "tasks" / "001-fizzbuzz")
     with DyingSandbox() as sb:
-        traj = run_task(task, ScriptedModel(["```bash\nls\n```"]), sb, runs_dir=tmp_path)
+        traj = run_task(task, ScriptedModel(["```bash\nls\n```"]), sb, runs_dir=tmp_path, protocol="text")
     assert traj["exit_status"] == "error" and "daemon went away" in traj["error"]
     assert not traj["check"]["passed"] and Path(traj["path"]).exists()
 
@@ -100,3 +100,12 @@ def test_ollama_provider_points_at_localhost(monkeypatch):
     m = get_model("ollama", None)
     assert m.base_url == "http://localhost:11434/v1" and m.name == "qwen2.5-coder:7b"
     assert m.api_key == "ollama" and m.request_timeout == 600
+
+
+def test_runs_in_the_same_second_do_not_overwrite(tmp_path):
+    task = load_task(ROOT / "tasks" / "001-fizzbuzz")
+    paths = set()
+    for _ in range(3):
+        with LocalSandbox() as sb:
+            paths.add(run_task(task, ScriptedModel(["```bash\nsubmit\n```"]), sb, runs_dir=tmp_path, protocol="text")["path"])
+    assert len(paths) == 3

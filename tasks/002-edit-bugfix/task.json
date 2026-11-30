@@ -1,0 +1,15 @@
+{
+  "id": "002-edit-bugfix",
+  "instruction": "The tests in /workspace/test_stats.py fail. Find and fix the bug in /workspace/stats.py. Do not change test_stats.py. Run `python3 test_stats.py` to confirm the fix.",
+  "checks": [
+    {
+      "type": "shell",
+      "cmd": "python3 test_stats.py"
+    },
+    {
+      "type": "shell",
+      "cmd": "echo 'd9f1a0ccb857fc8f3b9fdbb606f05ec05d7b92bf  test_stats.py' | sha1sum -c -"
+    }
+  ],
+  "max_steps": 15
+}

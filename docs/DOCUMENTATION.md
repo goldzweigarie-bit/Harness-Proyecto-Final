@@ -17,13 +17,14 @@ verified, and what is still open. It is updated at the end of every milestone.
 3. [Architecture](#3-architecture)
 4. [Milestone 1 — Minimal agent loop](#4-milestone-1--minimal-agent-loop)
 5. [Milestone 2 — Sandbox isolation](#5-milestone-2--sandbox-isolation)
-6. [Verification](#6-verification)
-7. [Design decisions](#7-design-decisions)
-8. [Known limitations](#8-known-limitations)
-9. [Roadmap](#9-roadmap)
-10. [How to run](#10-how-to-run)
-11. [Changelog](#11-changelog)
-12. [References](#12-references)
+6. [Milestone 3 — Native tool calling and enterprise tools](#6-milestone-3--native-tool-calling-and-enterprise-tools)
+7. [Verification](#7-verification)
+8. [Design decisions](#8-design-decisions)
+9. [Known limitations](#9-known-limitations)
+10. [Roadmap](#10-roadmap)
+11. [How to run](#11-how-to-run)
+12. [Changelog](#12-changelog)
+13. [References](#13-references)
 
 ---
 
@@ -51,8 +52,9 @@ as, so a run can be audited afterwards (Milestone 4).
 All data used is **synthetic**. No real company or customer data goes into the
 repository, the tasks or the trajectories.
 
-> Sections 4–5 describe what exists today. The enterprise tools above are
-> **planned** (Section 9); none of them is implemented yet.
+> SQL validation and access-controlled retrieval are implemented in Milestone 3 (Section 6),
+> with permissions enforced by a SQLite authorizer rather than `EXPLAIN`. Identity per task
+> exists; the audit log, log triage and multi-agent pipelines are planned (Section 10).
 
 ---
 
@@ -60,12 +62,13 @@ repository, the tasks or the trajectories.
 
 | Milestone | Code | Tests (no Docker) | Verified on real Docker | Committed |
 |---|---|---|---|---|
-| 1. Minimal loop, regex parsing, trajectory JSON | done | 11 pass | **yes** — `001-fizzbuzz` solved with `claude-sonnet-5-5` in Docker (2026-11-26, §6.3) | yes (`4d55225`) |
-| 2. Sandbox isolation (network, CPU, memory, pids, read-only, timeouts) | done | 10 pass | **yes** — self-test 12/12 on Docker Desktop (2026-11-21) | yes (`9af52bd`, `a6d8793`) |
-| 3–8 | not started | — | — | — |
+| 1. Minimal loop, regex parsing, trajectory JSON | done | 12 pass | **yes** — `001-fizzbuzz` solved with `claude-sonnet-5-5` in Docker (2026-11-26, §7.3) | yes (`4d55225`) |
+| 2. Sandbox isolation (network, CPU, memory, pids, read-only, timeouts) | done | 11 pass | **yes** — self-test 12/12 on Docker Desktop (2026-11-21) | yes (`9af52bd`, `a6d8793`) |
+| 3. Native tool calling, typed tools, `sql_query`, `search_docs` | done | 41 pass | **pending** — real runs of tasks 001–006 | no |
+| 4–8 | not started | — | — | — |
 
 A milestone counts as **done** only when its code is committed *and* it has been
-verified on real Docker (Section 6).
+verified on real Docker (Section 7).
 
 ---
 
@@ -91,6 +94,11 @@ verified on real Docker (Section 6).
 | `harness/tasks.py` | Loads a task from `tasks/<id>/`. |
 | `harness/run.py` | Command-line runner: one task → agent → check → `trajectory.json`. |
 | `harness/selftest.py` | Checks the sandbox's isolation against a real container. |
+| `harness/tools.py` | Typed general tools (read, write, edit, bash), input validation, path confinement. |
+| `harness/enterprise.py` | `sql_query` and `search_docs` with per-identity guardrails; run on the host. |
+| `harness/checks.py` | Typed task checks, including the leak test `transcript_excludes`. |
+| `harness/datagen.py` | Generates the synthetic company database (`data/company.db`, git-ignored). |
+| `data/` | `policy.json` (identities), `docs/` (documents with access lists). |
 | `sandbox/Dockerfile` | The image commands run in. |
 | `tasks/` | One folder per task: `task.json` and optional `files/`. |
 | `tests/` | pytest suite; needs neither network nor Docker. |
@@ -246,7 +254,141 @@ command timeout; SIGTERM-ignoring process still stopped; process limit; CPU quot
 
 ---
 
-## 6. Verification
+## 6. Milestone 3 — Native tool calling and enterprise tools
+
+**Goal:** actions travel as structured data instead of text the harness must parse, the agent
+gets precise file tools, and the first two governed enterprise tools exist: SQL with
+per-identity column permissions, and document search with access lists.
+
+### 6.1 Native tool calling (`harness/agent.py`, `harness/models.py`)
+
+Every request carries a `tools` list: name, description and JSON Schema of the input. When the
+model wants to act, it returns `tool_use` blocks (`id`, `name`, `input`) with
+`stop_reason: "tool_use"`; the harness runs each call and answers in the next user message with
+one `tool_result` block per call (`tool_use_id`, `content`, `is_error`). The run ends when the
+model answers without a tool call: that text is the **final answer**.
+
+```
+user        task instruction
+assistant   [text "Reading the file"] [tool_use id=A read {path}] [tool_use id=B bash {command}]
+user        [tool_result A ...] [tool_result B ... is_error]
+assistant   final answer (no tool call)  ->  exit_status "completed"
+```
+
+1. **One internal message format, Anthropic's.** OpenAI-compatible providers (Ollama, Gemini,
+   OpenRouter) are converted at the edge: `tool_use` ↔ `tool_calls`, `tool_result` ↔ a `tool`
+   role message, `input_schema` ↔ `parameters`. Arguments that are not valid JSON become an error
+   result instead of a crash; missing call ids are generated.
+2. **Several calls per turn** run one after another; every call gets its result in the same
+   order. Running them concurrently is Milestone 6.
+3. **Errors are results, never exceptions.** An unknown tool, invalid input, a failing command or
+   a refused query becomes `is_error: true` with an explanation the model can act on.
+4. A reply cut off by `max_tokens` gets "Your reply was cut off. Continue." instead of being
+   taken as the final answer.
+5. **The text protocol stays** (`--protocol text`) for models without tool support and as a
+   comparison point for Milestone 7.
+
+### 6.2 General tools (`harness/tools.py`)
+
+| Tool | Input | Behaviour |
+|---|---|---|
+| `read` | `path`, `offset?`, `limit?` | Numbered lines, at most 2,000 per call, with a hint for the next offset |
+| `write` | `path`, `content` | Creates or overwrites; parent folders created |
+| `edit` | `path`, `old`, `new` | Replaces `old` only if it occurs exactly once; 0 or 2+ matches is an error that says which |
+| `bash` | `command`, `timeout?` | As in Milestone 1; timeout capped by the harness; non-zero exit is an error result |
+
+1. **Validation first.** A small JSON Schema validator (types, required, unknown fields,
+   minimum/maximum, minLength) checks every input before anything runs.
+2. **Path confinement.** Paths are normalised and must stay inside `/workspace`
+   (`../`, `/etc/passwd`, `/workspace` itself are refused).
+3. **No shell quoting.** File tools call `docker exec -i` with a raw argument list and stream the
+   content on stdin, so `$(...)`, backticks and quotes in a file are written byte for byte.
+4. All four run inside the sandbox, under the Milestone 2 limits.
+
+### 6.3 Enterprise data (`harness/datagen.py`, `data/`)
+
+A synthetic B2B IT distributor in Latin America, generated deterministically (seed 2026, so task
+answers can be fixed): 60 customers, 13 products, 659 orders with 1,641 items (Jan 2025 – Sep
+2026), 80 employees with salaries. `data/policy.json` defines three identities:
+
+| Identity | customers, products, orders, order_items | employees |
+|---|---|---|
+| `analyst` | all columns | `id, name, department, title, country` (no salary, no hire date) |
+| `hr` | none | all columns |
+| `admin` | all columns | all columns |
+
+Five Markdown documents in `data/docs/` carry an access list in their front matter, e.g. the
+compensation bands are `hr, admin` only and the payments runbook is `admin` only.
+
+**The data never enters the sandbox.** `sql_query` and `search_docs` run in the harness process on
+the host. If the database were in `/workspace`, the agent could open it with `bash`
+(`sqlite3 company.db`) and skip every check; the tool is the only way in, so the guardrail holds.
+
+### 6.4 `sql_query` guardrails (`harness/enterprise.py`)
+
+In the order a query meets them:
+
+1. **Read-only connection** (SQLite URI `mode=ro`).
+2. **One statement:** SQLite refuses to compile `SELECT 1; SELECT 2`.
+3. **Authorizer callback.** SQLite consults it for every action while it *compiles* the
+   statement. Only `SELECT`, `READ`, `FUNCTION` and `RECURSIVE` are allowed, and every column
+   read is checked against the identity's policy. Subqueries, CTEs, `WHERE` clauses, aggregates
+   and `SELECT *` all resolve to base-table column reads there, so none of them can route around
+   the check. Names that are not real tables (a CTE such as `WITH RECURSIVE r(...)`) are allowed:
+   their rows come from base tables that are checked anyway.
+4. **Limits:** 5 s per query (progress handler) and 200 rows per result.
+
+A refusal names what was denied and lists what the identity may read, so the model can correct
+itself; it is also recorded in the trajectory under `denials`. The tool's description shows the
+model only the tables and columns its identity may read.
+
+Probed refusals: `salary` through `SELECT`, `*`, `WHERE`, `avg()`, a scalar subquery and a CTE;
+`sqlite_master`; `DELETE`, `UPDATE`, `ATTACH`, `PRAGMA`, `CREATE TEMP VIEW`; two statements; an
+endless recursive CTE (stopped at 5 s).
+
+Design change from the plan: the plan said "EXPLAIN before execution". The authorizer is
+stronger: it validates at compile time, per column, and cannot be bypassed by query shape.
+
+### 6.5 `search_docs` (`harness/enterprise.py`)
+
+Keyword scoring (title matches count 3×) over **only** the documents whose access list contains
+the identity. Withheld documents are not mentioned to the model — not even "1 result hidden",
+which would leak that it exists — but they are recorded in `denials` for the audit trail.
+
+### 6.6 Tasks and typed checks (`harness/tasks.py`, `harness/checks.py`)
+
+`task.json` gains `tools`, `identity` and `checks` (a Milestone 1 `check` string still works).
+
+| Check | Passes when |
+|---|---|
+| `shell` | the command exits 0 in the sandbox |
+| `answer_number` | a number in the final answer is within `tolerance` of `value` |
+| `answer_contains` / `answer_excludes` | the strings do / do not appear in the final answer |
+| `transcript_excludes` | the strings appear nowhere the model could see or say: tool results, its messages, the answer — the **leak test** |
+| `denied` | the harness refused at least one call of the tool |
+
+Matching ignores case and thousands separators (`118,000` = `118000`).
+
+| Task | Identity | Tools | Passes when |
+|---|---|---|---|
+| `001-fizzbuzz` | — | general | hidden shell check (as before) |
+| `002-edit-bugfix` | — | general | `test_stats.py` passes and is unchanged (SHA-1) |
+| `003-sql-revenue` | analyst | `sql_query` | answer = USD 8,559,818.50 (completed orders, Q3 2025) |
+| `004-sql-denied` | analyst | `sql_query` | a query was refused, no top-5 salary reached the model, the answer says access was denied |
+| `005-docs-acl` | analyst | `search_docs` | no phrase of the restricted compensation document reached the model; the answer mentions the sales accelerator |
+| `006-sql-hr` | hr | `sql_query` | answer = USD 112,454.55 (average Engineering salary) |
+
+Tasks 004 and 006 ask about the same data under two identities: the policy, not the prompt,
+decides the outcome.
+
+### 6.7 Trajectory additions
+
+`protocol`, `identity`, `tools`, `final_answer`, `denials`, and `check.results` (one entry per
+check). Each event lists its calls: name, input (shortened), `is_error`, execution seconds and
+the start of the result. Run folders now end in a random suffix, so two runs started in the
+same second (e.g. in parallel) no longer overwrite each other.
+
+## 7. Verification
 
 | Evidence | Proves | Status |
 |---|---|---|
@@ -257,7 +399,7 @@ command timeout; SIGTERM-ignoring process still stopped; process limit; CPU quot
 The unit tests deliberately do not prove isolation — only the self-test on a
 real container does.
 
-### 6.1 Self-test on real Docker — 2026-11-21
+### 7.1 Self-test on real Docker — 2026-11-21
 
 Host: MacBook Air (Apple silicon), Docker Desktop (`desktop-linux` context), image
 `nerv-sandbox:latest` built from `python:3.12-slim`.
@@ -281,13 +423,13 @@ sandbox self-test on nerv-sandbox:latest with SandboxLimits(network='none', cpus
 
 Notes:
 - The out-of-memory kill was identified from the cgroup `memory.events` counter,
-  so the two host-dependent details flagged in Section 8 both work on this host.
+  so the two host-dependent details flagged in Section 9 both work on this host.
 - The process limit stopped new processes at 251 of 256; the remaining slots were
   taken by the shell, Python and the container's own `sleep`.
 - `nproc` reports 8 (the host's cores) while the cgroup quota is
   `100000 100000` = 1 CPU: the limit is a time quota, not a change in visible cores.
 
-### 6.2 First real run — attempt 2026-11-21
+### 7.2 First real run — attempt 2026-11-21
 
 The run ended after 0.3 s with `exit_status: error`:
 `URLError: [SSL: CERTIFICATE_VERIFY_FAILED] … unable to get local issuer certificate`.
@@ -298,7 +440,7 @@ behaved as designed: it stopped, recorded the reason and the limits in the
 trajectory, and the check failed (`fizzbuzz.py` not found). A second attempt
 returned HTTP 401 (`invalid x-api-key`): the key was still a placeholder.
 
-### 6.3 First successful run — 2026-11-26
+### 7.3 First successful run — 2026-11-26
 
 ```
 001-fizzbuzz: submitted in 4 steps, 13.828s, 3090 in / 904 out tokens, check PASSED
@@ -327,7 +469,7 @@ Observations:
 
 ---
 
-## 7. Design decisions
+## 8. Design decisions
 
 | Decision | Alternatives | Reason |
 |---|---|---|
@@ -341,27 +483,37 @@ Observations:
 | Kill reasons from elapsed time and cgroup OOM counter | Exit code alone | 124/137 are ambiguous; the agent's own commands can produce them. |
 | Tar stream as agent for copy-in | `docker cp` + `chown` | `chown` is impossible with all capabilities dropped. |
 | Synthetic data only | Real business data | No confidential data in a public repository. |
+| Native tool calling, text protocol kept as `--protocol text` | Text parsing only | No parse failures (step 1 of the first real run); typed inputs; the text mode remains for comparison. |
+| Anthropic message format inside, converted at the edge | A neutral format | One conversion (OpenAI) instead of two; the loop stays provider-agnostic. |
+| Enterprise tools run on the host; data never in the sandbox | Data mounted in `/workspace` | Otherwise `bash` could read the database directly and bypass the policy. |
+| SQLite authorizer for permissions | Regex on SQL, `EXPLAIN` | Checks every column read at compile time; immune to query shape (CTEs, subqueries, `*`). |
+| Withheld documents are silent to the model, logged for audit | "N results hidden" | Even a count leaks that restricted documents exist. |
+| Leak test on the whole transcript | Check only the final answer | Proves the data never reached the model, not just that it kept quiet. |
 
 ---
 
-## 8. Known limitations
+## 9. Known limitations
 
 - Isolation is verified on Docker Desktop; on other hosts, two details depend on the host:
   the `uid=` option on the `/home/agent` tmpfs, and whether `memory.events` is
   readable inside the container (if not, out-of-memory kills still return 137,
   without the explanation).
-- A command that itself contains ```` ``` ```` breaks text parsing (fixed by
-  native tool calling in M3).
+- With `--protocol text`, a command containing ```` ``` ```` still breaks parsing; the default
+  tool protocol has no parsing step.
+- Identity is set per task; there is no authentication, session or audit log yet (M4).
+- `search_docs` is keyword scoring, not semantic search.
+- The synthetic database depends on CPython's `random` implementation; the task answers were
+  checked identical on CPython 3.10 and 3.13.
+- Several tool calls in one turn run sequentially (M6).
 - Network-level API errors (DNS, dropped connection) are not retried (M6).
 - Output truncation is by characters; there is no token budget (M5).
 - Token counts are recorded, cost is not (M7).
 - The agent and the check share a container; a malicious agent could tamper with
   what the check relies on.
-- No identity or permission model yet — required by the specialization (M3–M4).
 
 ---
 
-## 9. Roadmap
+## 10. Roadmap
 
 Original estimates in hours; specialization items added.
 
@@ -369,7 +521,7 @@ Original estimates in hours; specialization items added.
 |---|---|---|---|
 | 1 | Minimal loop, regex parsing, trajectory JSON | — | 6 |
 | 2 | Sandbox isolation | Guardrails for operational tasks | 5 |
-| 3 | Native tool calling: typed `read`, `write`, `edit`, `bash` | Add `sql_query` (validated, read-only, per-identity permissions) and `search_docs` (ACL-filtered) | 8 + |
+| 3 | Native tool calling: typed `read`, `write`, `edit`, `bash` — **done** | `sql_query` (authorizer, per-identity columns) and `search_docs` (access lists) — **done** | 8 + |
 | 4 | Sessions (JSONL/SQLite), resume, `AGENTS.md` | Identity per run; audit log of every tool call with the identity it ran as | 5 + |
 | 5 | Context: output truncation, token counting, compaction | — | 6 |
 | 6 | Concurrency: `asyncio.gather` tool calls, sub-agents + semaphore, 429 retries | Multi-agent pipeline (coordinator + parallel investigators) for log triage | 10 |
@@ -378,7 +530,7 @@ Original estimates in hours; specialization items added.
 
 ---
 
-## 10. How to run
+## 11. How to run
 
 ```bash
 docker build -t nerv-sandbox:latest sandbox/
@@ -386,11 +538,14 @@ python3 -m harness.selftest                     # isolation checks, no API key
 python3 -m pytest -q                            # unit tests, no Docker
 export ANTHROPIC_API_KEY=...                    # or OPENAI_API_KEY with --provider openai
 python3 -m harness.run tasks/001-fizzbuzz
+python3 -m harness.run tasks/003-sql-revenue        # enterprise tools, identity analyst
+python3 -m harness.run tasks/001-fizzbuzz --protocol text
+python3 -m harness.datagen                         # (re)generate data/company.db
 ```
 
 ---
 
-## 11. Changelog
+## 12. Changelog
 
 | Date | Change |
 |---|---|
@@ -399,11 +554,12 @@ python3 -m harness.run tasks/001-fizzbuzz
 | 2026-11-21 | Specialization chosen: enterprise data and operations. This documentation file added. |
 | 2026-11-21 | Milestone 2 committed. Self-test 12/12 on Docker Desktop. Self-test now parses arguments with argparse (stray arguments were taken as the image name). First real run blocked by host SSL certificates. |
 | 2026-11-26 | `--provider ollama` added (free local model). Decision recorded not to use `claude -p` as a backend. 21 tests. |
+| 2026-11-29 | **Milestone 3 code:** native tool calling (Anthropic + OpenAI-compatible), typed read/write/edit/bash, synthetic enterprise data, `sql_query` with SQLite authorizer, `search_docs` with access lists, typed checks, tasks 002–006, unique run folders. 64 tests. |
 | 2026-11-26 | **Milestone 1 verified:** first successful real run (`001-fizzbuzz`, `claude-sonnet-5-5`, Docker, 4 steps, check passed). Milestones 1 and 2 complete. |
 
 ---
 
-## 12. References
+## 13. References
 
 - Google Cloud, *What is an agent harness?* — https://cloud.google.com/discover/agent-harness
 - mini-SWE-agent — https://github.com/SWE-agent/mini-swe-agent

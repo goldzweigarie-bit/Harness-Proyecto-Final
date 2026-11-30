@@ -1,17 +1,103 @@
 """Model providers. Standard library only (urllib), so the harness has no dependencies.
 
-Each model exposes: query(system: str, messages: list[dict]) -> (text, usage)
+Two interfaces:
+  query(system, messages) -> (text, usage)                   text protocol (Milestone 1)
+  query_tools(system, messages, tools) -> Turn                native tool calling (Milestone 3)
 where usage = {"input_tokens": int, "output_tokens": int}.
+
+Messages are kept in ONE internal format, Anthropic's: an assistant turn is a list of
+{"type":"text"} and {"type":"tool_use","id","name","input"} blocks; the reply to it is a user
+turn of {"type":"tool_result","tool_use_id","content","is_error"} blocks. OpenAI-compatible
+providers are converted at the edge (to_openai_messages / from_openai_message).
 """
 from __future__ import annotations
 
 import json
 import os
 import time
+import uuid
+from dataclasses import dataclass, field
 import urllib.error
 import urllib.request
 
 RETRY_STATUS = {429, 500, 502, 503, 529}
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    input: dict
+    error: str | None = None   # set when the provider sent arguments that are not valid JSON
+
+
+@dataclass
+class Turn:
+    text: str
+    calls: list[ToolCall]
+    stop_reason: str            # "tool_use" | "end_turn" | "max_tokens" | ...
+    usage: dict
+    content: list[dict] = field(default_factory=list)   # the assistant turn, internal format
+
+
+def _usage(inp: int = 0, out: int = 0) -> dict:
+    return {"input_tokens": inp or 0, "output_tokens": out or 0}
+
+
+def assistant_content(text: str, calls: list[ToolCall]) -> list[dict]:
+    blocks = [{"type": "text", "text": text}] if text.strip() else []
+    return blocks + [{"type": "tool_use", "id": c.id, "name": c.name, "input": c.input if c.error is None else {}}
+                     for c in calls]
+
+
+def tool_specs_anthropic(tools) -> list[dict]:
+    return [{"name": t.name, "description": t.description, "input_schema": t.input_schema} for t in tools]
+
+
+def tool_specs_openai(tools) -> list[dict]:
+    return [{"type": "function", "function": {"name": t.name, "description": t.description,
+                                              "parameters": t.input_schema}} for t in tools]
+
+
+def to_openai_messages(system: str, messages: list[dict]) -> list[dict]:
+    """Internal (Anthropic-format) history -> OpenAI chat messages."""
+    out = [{"role": "system", "content": system}]
+    for m in messages:
+        if isinstance(m["content"], str):
+            out.append({"role": m["role"], "content": m["content"]})
+            continue
+        if m["role"] == "assistant":
+            text = "".join(b["text"] for b in m["content"] if b["type"] == "text")
+            calls = [{"id": b["id"], "type": "function",
+                      "function": {"name": b["name"], "arguments": json.dumps(b["input"])}}
+                     for b in m["content"] if b["type"] == "tool_use"]
+            msg = {"role": "assistant", "content": text or None}
+            if calls:
+                msg["tool_calls"] = calls
+            out.append(msg)
+        else:
+            for b in m["content"]:
+                if b["type"] == "tool_result":
+                    out.append({"role": "tool", "tool_call_id": b["tool_use_id"],
+                                "content": ("ERROR: " if b.get("is_error") else "") + b["content"]})
+                elif b["type"] == "text":
+                    out.append({"role": "user", "content": b["text"]})
+    return out
+
+
+def from_openai_message(msg: dict) -> tuple[str, list[ToolCall]]:
+    calls = []
+    for c in msg.get("tool_calls") or []:
+        raw = c.get("function", {}).get("arguments") or "{}"
+        cid = c.get("id") or f"call_{uuid.uuid4().hex[:12]}"   # some servers omit ids
+        try:
+            args = raw if isinstance(raw, dict) else json.loads(raw)
+            if not isinstance(args, dict):
+                raise ValueError("arguments must be a JSON object")
+            calls.append(ToolCall(cid, c["function"]["name"], args))
+        except (ValueError, TypeError) as e:
+            calls.append(ToolCall(cid, c["function"]["name"], {}, error=f"arguments are not valid JSON: {e}"))
+    return msg.get("content") or "", calls
 
 
 def _post_json(url: str, headers: dict, body: dict, retries: int = 4, timeout: int = 120) -> dict:
@@ -46,6 +132,19 @@ class AnthropicModel:
         u = resp.get("usage", {})
         return text, {"input_tokens": u.get("input_tokens", 0), "output_tokens": u.get("output_tokens", 0)}
 
+    def query_tools(self, system, messages, tools) -> Turn:
+        resp = _post_json(
+            "https://api.anthropic.com/v1/messages",
+            {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"},
+            {"model": self.name, "max_tokens": self.max_tokens, "system": system, "messages": messages,
+             "tools": tool_specs_anthropic(tools)},
+        )
+        text = "".join(b.get("text", "") for b in resp["content"] if b["type"] == "text")
+        calls = [ToolCall(b["id"], b["name"], b.get("input") or {}) for b in resp["content"] if b["type"] == "tool_use"]
+        u = resp.get("usage", {})
+        return Turn(text, calls, resp.get("stop_reason", ""), _usage(u.get("input_tokens"), u.get("output_tokens")),
+                    assistant_content(text, calls))
+
 
 class OpenAICompatModel:
     """Any /chat/completions endpoint: OpenAI, OpenRouter, Ollama, vLLM..."""
@@ -70,13 +169,43 @@ class OpenAICompatModel:
         return resp["choices"][0]["message"]["content"] or "", {
             "input_tokens": u.get("prompt_tokens", 0), "output_tokens": u.get("completion_tokens", 0)}
 
+    def query_tools(self, system, messages, tools) -> Turn:
+        resp = _post_json(
+            f"{self.base_url}/chat/completions",
+            {"authorization": f"Bearer {self.api_key}"},
+            {"model": self.name, "max_tokens": self.max_tokens,
+             "messages": to_openai_messages(system, messages), "tools": tool_specs_openai(tools)},
+            timeout=self.request_timeout,
+        )
+        choice = resp["choices"][0]
+        text, calls = from_openai_message(choice["message"])
+        stop = {"tool_calls": "tool_use", "stop": "end_turn", "length": "max_tokens"}.get(choice.get("finish_reason"),
+                                                                                       choice.get("finish_reason") or "")
+        if calls:
+            stop = "tool_use"
+        u = resp.get("usage", {})
+        return Turn(text, calls, stop, _usage(u.get("prompt_tokens"), u.get("completion_tokens")),
+                    assistant_content(text, calls))
+
 
 class ScriptedModel:
-    """Replays canned replies. For tests and for checking the sandbox without spending tokens."""
+    """Replays canned replies. For tests and for checking the sandbox without spending tokens.
 
-    def __init__(self, replies: list[str]):
+    Text protocol: replies are strings. Tool protocol: replies are dicts
+    {"text": "...", "calls": [("read", {"path": "x"}), ...]}; no calls = final answer.
+    """
+
+    def __init__(self, replies: list):
         self.name = "scripted"
         self.replies = list(replies)
+        self.seen: list[list[dict]] = []   # the messages each query_tools call received
+
+    def query_tools(self, system, messages, tools) -> Turn:
+        self.seen.append(json.loads(json.dumps(messages)))
+        r = self.replies.pop(0) if self.replies else {"text": "done"}
+        calls = [ToolCall(f"toolu_{i}_{len(self.seen)}", n, a) for i, (n, a) in enumerate(r.get("calls", []))]
+        return Turn(r.get("text", ""), calls, "tool_use" if calls else "end_turn", _usage(),
+                    assistant_content(r.get("text", ""), calls))
 
     def query(self, system, messages):
         if not self.replies:

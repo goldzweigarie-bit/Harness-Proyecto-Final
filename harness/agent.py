@@ -1,4 +1,4 @@
-"""The minimal agent loop (Milestone 1).
+"""The agent loops: text protocol (Milestone 1) and native tool calling (Milestone 3).
 
 One tool (bash), linear message history, regex action parsing.
 The model replies with reasoning plus exactly one ```bash block; the harness
@@ -63,6 +63,7 @@ class Result:
     events: list[dict] = field(default_factory=list)
     usage: dict = field(default_factory=lambda: {"input_tokens": 0, "output_tokens": 0})
     error: str | None = None
+    final_answer: str | None = None
 
 
 def run_agent(model, sandbox, task: str, max_steps: int = 30, cmd_timeout: int = 60) -> Result:
@@ -104,4 +105,78 @@ def run_agent(model, sandbox, task: str, max_steps: int = 30, cmd_timeout: int =
         event.update(command=command, returncode=rc, exec_s=round(time.monotonic() - t1, 3))
         res.events.append(event)
         messages.append({"role": "user", "content": format_observation(rc, out)})
+    return res
+
+
+# =============================================================== Milestone 3: native tool calling
+
+TOOLS_SYSTEM_PROMPT = """You are an autonomous agent working inside a Linux sandbox with no network access.
+Your working directory is /workspace. Use the tools to complete the task: read and inspect before you
+change things, and check your work.{identity}
+When the task is complete, reply with your final answer as plain text and make no tool call."""
+
+
+def tools_system_prompt(identity: str | None) -> str:
+    line = (f"\nYou act as identity '{identity}'. Company data tools only return what this identity may see; "
+            "if access is denied, say so in your answer instead of trying to work around it.") if identity else ""
+    return TOOLS_SYSTEM_PROMPT.format(identity=line)
+
+
+def _short(value, limit: int = 300) -> str:
+    s = value if isinstance(value, str) else repr(value)
+    return s if len(s) <= limit else s[:limit] + f"... [{len(s) - limit} more chars]"
+
+
+def run_agent_tools(model, tools: dict, ctx, task: str, max_steps: int = 30) -> Result:
+    """The loop with typed tools. One step = one model call plus the tool calls it requested.
+
+    The model ends the run by answering without a tool call; that text is the final answer.
+    Several calls in one turn run one after another here (Milestone 6 runs them concurrently).
+    """
+    from .tools import run_tool  # local import keeps the text protocol free of tool code
+
+    system = tools_system_prompt(ctx.identity)
+    tool_list = list(tools.values())
+    messages = [{"role": "user", "content": task}]
+    res = Result(exit_status="step_limit", steps=0, messages=messages)
+    for step in range(1, max_steps + 1):
+        res.steps = step
+        t0 = time.monotonic()
+        try:
+            turn = model.query_tools(system, messages, tool_list)
+        except Exception as e:
+            res.exit_status, res.error = "error", f"{type(e).__name__}: {e}"
+            break
+        event = {"step": step, "model_s": round(time.monotonic() - t0, 3), "usage": turn.usage,
+                 "stop_reason": turn.stop_reason, "calls": []}
+        for k in res.usage:
+            res.usage[k] += turn.usage.get(k, 0)
+
+        if not turn.calls:
+            if turn.stop_reason == "max_tokens":      # cut off mid-answer: ask it to continue
+                messages.append({"role": "assistant",
+                                 "content": turn.content or [{"type": "text", "text": "(cut off)"}]})
+                messages.append({"role": "user", "content": "Your reply was cut off. Continue."})
+                res.events.append(event)
+                continue
+            messages.append({"role": "assistant", "content": turn.content or [{"type": "text", "text": "(empty)"}]})
+            res.exit_status, res.final_answer = "completed", turn.text
+            res.events.append(event)
+            break
+
+        messages.append({"role": "assistant", "content": turn.content})
+        results = []
+        for call in turn.calls:
+            t1 = time.monotonic()
+            if call.error:
+                from .tools import ToolResult
+                out = ToolResult(call.error, True)
+            else:
+                out = run_tool(tools, ctx, call.name, call.input)
+            event["calls"].append({"name": call.name, "input": _short(call.input), "is_error": out.is_error,
+                                   "exec_s": round(time.monotonic() - t1, 3), "result": _short(out.content, 200)})
+            results.append({"type": "tool_result", "tool_use_id": call.id, "content": out.content,
+                            "is_error": out.is_error})
+        messages.append({"role": "user", "content": results})
+        res.events.append(event)
     return res

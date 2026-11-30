@@ -91,6 +91,16 @@ class DockerSandbox:
                 out += f"\n[harness] command timed out after {timeout}s"
         return rc, out
 
+    def run(self, argv: list[str], input: bytes | None = None, timeout: int = 60) -> tuple[int, bytes, bytes]:
+        """Run argv directly (no shell parsing) in /workspace, optionally feeding stdin.
+        Used by the typed file tools, so file contents and paths never pass through bash quoting."""
+        cmd = ["docker", "exec", "-i", "-w", self.workdir, self.name, "timeout", "-k", "5", str(timeout), *argv]
+        try:
+            p = subprocess.run(cmd, input=input, capture_output=True, timeout=timeout + 20)
+        except subprocess.TimeoutExpired:
+            return TIMEOUT_RC, b"", f"[harness] timed out after {timeout}s".encode()
+        return p.returncode, p.stdout, p.stderr
+
     def _oom_kills(self) -> int | None:
         """oom_kill count from the container's cgroup v2 memory.events, or None if unreadable.
         The counter only grows, so comparing with the last value seen tells us about new kills."""
@@ -137,6 +147,13 @@ class LocalSandbox:
         except subprocess.TimeoutExpired:
             return TIMEOUT_RC, f"[harness] command timed out after {timeout}s"
         return p.returncode, p.stdout + p.stderr
+
+    def run(self, argv: list[str], input: bytes | None = None, timeout: int = 60) -> tuple[int, bytes, bytes]:
+        try:
+            p = subprocess.run(argv, input=input, cwd=self.workdir, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return TIMEOUT_RC, b"", f"[harness] timed out after {timeout}s".encode()
+        return p.returncode, p.stdout, p.stderr
 
     def copy_in(self, src_dir: str):
         shutil.copytree(src_dir, self.workdir, dirs_exist_ok=True)

@@ -102,3 +102,17 @@ def test_start_failure_is_clear(fake_docker):
     (fake_docker / "docker").write_text("#!/bin/bash\necho 'Unable to find image' >&2; exit 125\n")
     with pytest.raises(RuntimeError, match="could not start sandbox: Unable to find image"):
         DockerSandbox()
+
+
+def test_file_tools_through_docker_exec(fake_docker):
+    """write/read/edit go through `docker exec -i` with raw argv + stdin: no shell quoting of content."""
+    from harness.tools import GENERAL_TOOLS, ToolContext, run_tool
+    with DockerSandbox() as sb:
+        ctx = ToolContext(sandbox=sb)
+        content = "a = 'x'\nb = \"$(id)\" `whoami`\n"
+        assert not run_tool(GENERAL_TOOLS, ctx, "write", {"path": "d/f.py", "content": content}).is_error
+        assert (fake_docker / "ws" / "d" / "f.py").read_text() == content
+        assert not run_tool(GENERAL_TOOLS, ctx, "edit", {"path": "d/f.py", "old": "a = 'x'", "new": "a = 'y'"}).is_error
+        assert "a = 'y'" in run_tool(GENERAL_TOOLS, ctx, "read", {"path": "/workspace/d/f.py"}).content
+    log = (fake_docker / "log").read_text()
+    assert "exec -i -w /workspace" in log and "timeout -k 5 60 cat -- d/f.py" in log

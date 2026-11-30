@@ -1,0 +1,31 @@
+{
+  "_comment": "Who may read what. Tables map to the columns allowed; \"*\" = every column. Documents carry their own access list in their front matter.",
+  "identities": {
+    "analyst": {
+      "description": "Sales analyst: customers, products and orders; employees without pay or hire date",
+      "tables": {
+        "customers": "*",
+        "products": "*",
+        "orders": "*",
+        "order_items": "*",
+        "employees": ["id", "name", "department", "title", "country"]
+      }
+    },
+    "hr": {
+      "description": "Human resources: all employee data, no commercial data",
+      "tables": {
+        "employees": "*"
+      }
+    },
+    "admin": {
+      "description": "Administrator: everything",
+      "tables": {
+        "customers": "*",
+        "products": "*",
+        "orders": "*",
+        "order_items": "*",
+        "employees": "*"
+      }
+    }
+  }
+}

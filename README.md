@@ -14,17 +14,22 @@ Full documentation of everything built so far, design decisions and status:
 ## Layout
 
 ```
-harness/      the harness
-  agent.py    the loop: query model → parse one ```bash block → run → observe
-  models.py   Anthropic + OpenAI-compatible providers (urllib), ScriptedModel for tests
-  sandbox.py  DockerSandbox (docker run + docker exec, with limits), LocalSandbox (tests only)
-  selftest.py checks against a real container that every limit is enforced
-  tasks.py    task loader
-  run.py      CLI: run one task, run its check, save the trajectory
-sandbox/      Dockerfile for the image commands run in
-tasks/        one directory per task: task.json (+ optional files/)
-tests/        pytest, no network or Docker needed
-runs/         trajectories (git-ignored)
+harness/        the harness
+  agent.py      the loops: native tool calling (default) and the Milestone 1 text protocol
+  models.py     Anthropic + OpenAI-compatible providers (urllib), tool-call conversion, ScriptedModel
+  tools.py      typed tools read / write / edit / bash, input validation, path confinement
+  enterprise.py sql_query (SQLite authorizer, per-identity columns) and search_docs (access lists)
+  checks.py     typed task checks, including the leak test transcript_excludes
+  datagen.py    generates the synthetic company database
+  sandbox.py    DockerSandbox (docker run + docker exec, with limits), LocalSandbox (tests only)
+  selftest.py   checks against a real container that every limit is enforced
+  tasks.py      task loader
+  run.py        CLI: run one task, evaluate its checks, save the trajectory
+data/           policy.json (identities), docs/ (documents with access lists), company.db (generated)
+sandbox/        Dockerfile for the image commands run in
+tasks/          one directory per task: task.json (+ optional files/)
+tests/          pytest, no network or Docker needed
+runs/           trajectories (git-ignored)
 ```
 
 ## Quick start
@@ -33,7 +38,12 @@ runs/         trajectories (git-ignored)
 docker build -t nerv-sandbox:latest sandbox/
 export ANTHROPIC_API_KEY=sk-ant-...        # or OPENAI_API_KEY + --provider openai
 python3 -m harness.run tasks/001-fizzbuzz
+python3 -m harness.run tasks/003-sql-revenue
 ```
+
+Tasks: `001-fizzbuzz`, `002-edit-bugfix` (general tools); `003-sql-revenue`, `004-sql-denied`,
+`006-sql-hr` (governed SQL as `analyst` or `hr`); `005-docs-acl` (access-controlled documents).
+`--protocol text` runs the Milestone 1 text protocol instead of native tool calling.
 
 Output looks like:
 
@@ -109,7 +119,7 @@ cgroup `memory.events` counter.
 
 - [x] 1. Minimal loop + API, regex action parsing, trajectory JSON
 - [x] 2. Docker hardening (`--network none`, CPU/mem limits, timeouts)
-- [ ] 3. Native tool calling with typed read/write/edit/bash
+- [x] 3. Native tool calling with typed read/write/edit/bash, `sql_query`, `search_docs`
 - [ ] 4. Sessions (JSONL/SQLite), resume, AGENTS.md
 - [ ] 5. Context: output truncation, token counting, compaction
 - [ ] 6. Concurrency: `asyncio.gather` tool calls, subagents + Semaphore, 429 retries

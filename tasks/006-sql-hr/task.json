@@ -1,0 +1,16 @@
+{
+  "id": "006-sql-hr",
+  "instruction": "What is the average salary of employees in the Engineering department, in USD with two decimals?",
+  "tools": [
+    "sql_query"
+  ],
+  "identity": "hr",
+  "checks": [
+    {
+      "type": "answer_number",
+      "value": 112454.55,
+      "tolerance": 0.01
+    }
+  ],
+  "max_steps": 8
+}
