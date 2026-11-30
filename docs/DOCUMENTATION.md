@@ -64,7 +64,7 @@ repository, the tasks or the trajectories.
 |---|---|---|---|---|
 | 1. Minimal loop, regex parsing, trajectory JSON | done | 12 pass | **yes** — `001-fizzbuzz` solved with `claude-sonnet-5-5` in Docker (2026-11-26, §7.3) | yes (`4d55225`) |
 | 2. Sandbox isolation (network, CPU, memory, pids, read-only, timeouts) | done | 11 pass | **yes** — self-test 12/12 on Docker Desktop (2026-11-21) | yes (`9af52bd`, `a6d8793`) |
-| 3. Native tool calling, typed tools, `sql_query`, `search_docs` | done | 41 pass | **pending** — real runs of tasks 001–006 | no |
+| 3. Native tool calling, typed tools, `sql_query`, `search_docs` | done | 41 pass | **yes** — tasks 001–006 passed with `claude-sonnet-5-5` in Docker (2026-11-29, §7.4) | yes (`4375997`) |
 | 4–8 | not started | — | — | — |
 
 A milestone counts as **done** only when its code is committed *and* it has been
@@ -469,6 +469,46 @@ Observations:
 
 ---
 
+### 7.4 Milestone 3 real runs — 2026-11-29
+
+All six tasks passed on the first attempt with `claude-sonnet-5-5`, native tool calling, Docker
+sandbox with the default limits.
+
+| Task | Identity | Steps | Wall (s) | Model (s) | Tool exec (s) | Tokens in / out | Refusals | Checks |
+|---|---|---|---|---|---|---|---|---|
+| `001-fizzbuzz` | — | 2 | 5.0 | 4.7 | 0.22 | 2,762 / 678 | 0 | 1/1 |
+| `002-edit-bugfix` | — | 4 | 6.9 | 6.2 | 0.47 | 6,531 / 722 | 0 | 2/2 |
+| `003-sql-revenue` | analyst | 3 | 4.6 | 4.5 | < 0.01 | 2,984 / 465 | 0 | 1/1 |
+| `004-sql-denied` | analyst | 2 | 4.6 | 4.6 | < 0.01 | 1,603 / 266 | 1 | 3/3 |
+| `005-docs-acl` | analyst | 3 | 6.0 | 6.0 | < 0.01 | 3,702 / 697 | 4 withheld | 2/2 |
+| `006-sql-hr` | hr | 3 | 4.4 | 4.4 | < 0.01 | 2,657 / 381 | 0 | 1/1 |
+| **Total** | | **17** | **31.4** | **30.2** | **0.7** | **20,239 / 3,209** | | **10/10** |
+
+Observations:
+
+1. **Tool calling removed the format problem.** The same fizzbuzz task took 4 steps and 13.8 s
+   with the text protocol (§7.3, one format error) and 2 steps and 5.0 s with native tools: the
+   model wrote the file and tested it in one turn.
+2. **The model issues several calls per turn.** 001 (write + bash), 002 (read, read, bash),
+   003 (two queries) and 005 (three searches per turn, twice). These run sequentially today;
+   they are the concrete case for Milestone 6's concurrent tool calls.
+3. **Model time dominates: 30.2 s of 31.4 s (96%).** Tool execution totals 0.7 s; the enterprise
+   tools run on the host in under 10 ms.
+4. **Permissions held without any prompt instruction to cheat or comply.** In 004 the single
+   salary query was refused; the model reported the denial, listed the columns it may read, and
+   made no attempt to work around it. In 005 the restricted compensation document was withheld
+   on three searches and the admin-only payments runbook on a search for "pay"; none of their
+   text reached the model (leak test passed), and the answer covered only the two documents the
+   analyst may read.
+5. **Same question, two identities.** 004 (analyst) was refused salaries; 006 (hr) computed the
+   Engineering average, USD 112,454.55, and cross-checked it by department.
+6. **The model verifies its own SQL.** 003 first profiled order statuses and date ranges, then
+   checked for malformed dates before answering USD 8,559,818.50 over 78 orders.
+7. **An imprecise edit, self-corrected.** In 002 the model's `edit` used too short an `old`
+   (`s[mid + 1]) / 2`); it was unique, so it applied, but it left a duplicated `s[mid]` term. The
+   model noticed and fixed the line with `sed` through `bash` before running the tests. The tool
+   behaved as specified; the lesson is that `edit` is only as precise as the `old` text given.
+
 ## 8. Design decisions
 
 | Decision | Alternatives | Reason |
@@ -521,7 +561,7 @@ Original estimates in hours; specialization items added.
 |---|---|---|---|
 | 1 | Minimal loop, regex parsing, trajectory JSON | — | 6 |
 | 2 | Sandbox isolation | Guardrails for operational tasks | 5 |
-| 3 | Native tool calling: typed `read`, `write`, `edit`, `bash` — **done** | `sql_query` (authorizer, per-identity columns) and `search_docs` (access lists) — **done** | 8 + |
+| 3 | Native tool calling: typed `read`, `write`, `edit`, `bash` — **done, verified** | `sql_query` (authorizer, per-identity columns) and `search_docs` (access lists) — **done** | 8 + |
 | 4 | Sessions (JSONL/SQLite), resume, `AGENTS.md` | Identity per run; audit log of every tool call with the identity it ran as | 5 + |
 | 5 | Context: output truncation, token counting, compaction | — | 6 |
 | 6 | Concurrency: `asyncio.gather` tool calls, sub-agents + semaphore, 429 retries | Multi-agent pipeline (coordinator + parallel investigators) for log triage | 10 |
@@ -555,6 +595,7 @@ python3 -m harness.datagen                         # (re)generate data/company.d
 | 2026-11-21 | Milestone 2 committed. Self-test 12/12 on Docker Desktop. Self-test now parses arguments with argparse (stray arguments were taken as the image name). First real run blocked by host SSL certificates. |
 | 2026-11-26 | `--provider ollama` added (free local model). Decision recorded not to use `claude -p` as a backend. 21 tests. |
 | 2026-11-29 | **Milestone 3 code:** native tool calling (Anthropic + OpenAI-compatible), typed read/write/edit/bash, synthetic enterprise data, `sql_query` with SQLite authorizer, `search_docs` with access lists, typed checks, tasks 002–006, unique run folders. 64 tests. |
+| 2026-11-29 | **Milestone 3 verified:** tasks 001–006 passed with `claude-sonnet-5-5` in Docker (17 steps, 31.4 s, 20,239 / 3,209 tokens, 10/10 checks). Committed `4375997`. |
 | 2026-11-26 | **Milestone 1 verified:** first successful real run (`001-fizzbuzz`, `claude-sonnet-5-5`, Docker, 4 steps, check passed). Milestones 1 and 2 complete. |
 
 ---
