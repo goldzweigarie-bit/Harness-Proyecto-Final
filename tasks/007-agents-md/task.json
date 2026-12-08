@@ -1,0 +1,8 @@
+{
+  "id": "007-agents-md",
+  "instruction": "Write a Python script that prints the numbers 1 to 5 together with their squares, and run it to check the output.",
+  "checks": [
+    {"type": "shell", "cmd": "f=$(ls scripts/*.py 2>/dev/null | head -1) && test -n \"$f\" && head -1 \"$f\" | grep -qx '# owner: data-team' && python3 \"$f\" | head -1 | grep -q ',' && python3 \"$f\" | tr -d ' ' | grep -qx '5,25'"}
+  ],
+  "max_steps": 10
+}

@@ -21,15 +21,19 @@ harness/        the harness
   enterprise.py sql_query (SQLite authorizer, per-identity columns) and search_docs (access lists)
   checks.py     typed task checks, including the leak test transcript_excludes
   datagen.py    generates the synthetic company database
+  sessions.py   session log (session.jsonl), workspace snapshots, resume; `list` / `show`
+  audit.py      hash-chained audit log of every tool call; `verify` / `query`
+  instructions.py  loads company and project AGENTS.md into the system prompt
   sandbox.py    DockerSandbox (docker run + docker exec, with limits), LocalSandbox (tests only)
   selftest.py   checks against a real container that every limit is enforced
   tasks.py      task loader
   run.py        CLI: run one task, evaluate its checks, save the trajectory
-data/           policy.json (identities), docs/ (documents with access lists), company.db (generated)
+data/           policy.json (identities), docs/ (documents with access lists), AGENTS.md (company rules),
+                company.db (generated)
 sandbox/        Dockerfile for the image commands run in
 tasks/          one directory per task: task.json (+ optional files/)
 tests/          pytest, no network or Docker needed
-runs/           trajectories (git-ignored)
+runs/           sessions and audit.jsonl (git-ignored)
 ```
 
 ## Quick start
@@ -43,7 +47,18 @@ python3 -m harness.run tasks/003-sql-revenue
 
 Tasks: `001-fizzbuzz`, `002-edit-bugfix` (general tools); `003-sql-revenue`, `004-sql-denied`,
 `006-sql-hr` (governed SQL as `analyst` or `hr`); `005-docs-acl` (access-controlled documents).
+`007-agents-md` passes only if the agent follows the project's `AGENTS.md`.
 `--protocol text` runs the Milestone 1 text protocol instead of native tool calling.
+
+Sessions, identity and audit:
+
+```bash
+python3 -m harness.run tasks/006-sql-hr --identity analyst --user maria
+python3 -m harness.run --resume <session> --message "Now also ..."
+python3 -m harness.sessions list
+python3 -m harness.audit query --outcome denied
+python3 -m harness.audit verify
+```
 
 Output looks like:
 
@@ -120,7 +135,7 @@ cgroup `memory.events` counter.
 - [x] 1. Minimal loop + API, regex action parsing, trajectory JSON
 - [x] 2. Docker hardening (`--network none`, CPU/mem limits, timeouts)
 - [x] 3. Native tool calling with typed read/write/edit/bash, `sql_query`, `search_docs`
-- [ ] 4. Sessions (JSONL/SQLite), resume, AGENTS.md
+- [x] 4. Sessions (JSONL), resume, AGENTS.md, identity, hash-chained audit log
 - [ ] 5. Context: output truncation, token counting, compaction
 - [ ] 6. Concurrency: `asyncio.gather` tool calls, subagents + Semaphore, 429 retries
 - [ ] 7. Evaluation: 15–20 auto-checked tasks; success rate, cost, time, speedup

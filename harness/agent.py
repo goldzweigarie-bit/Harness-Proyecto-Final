@@ -127,18 +127,35 @@ def _short(value, limit: int = 300) -> str:
     return s if len(s) <= limit else s[:limit] + f"... [{len(s) - limit} more chars]"
 
 
-def run_agent_tools(model, tools: dict, ctx, task: str, max_steps: int = 30) -> Result:
+def run_agent_tools(model, tools: dict, ctx, task: str | None = None, max_steps: int = 30, *,
+                    system: str | None = None, messages: list | None = None,
+                    on_message=None, on_step=None) -> Result:
     """The loop with typed tools. One step = one model call plus the tool calls it requested.
 
     The model ends the run by answering without a tool call; that text is the final answer.
     Several calls in one turn run one after another here (Milestone 6 runs them concurrently).
-    """
-    from .tools import run_tool  # local import keeps the text protocol free of tool code
 
-    system = tools_system_prompt(ctx.identity)
+    Milestone 4 hooks:
+      messages    continue an existing conversation (resume) instead of starting from `task`
+      on_message  called with every message appended (the session log)
+      on_step     called with the step number after each completed step (workspace snapshot)
+      ctx.audit   when set, every tool call is written to the audit log
+    """
+    from .tools import ToolResult, run_tool  # local import keeps the text protocol free of tool code
+
+    system = system or tools_system_prompt(ctx.identity)
     tool_list = list(tools.values())
-    messages = [{"role": "user", "content": task}]
+    if messages is None:
+        messages = []
     res = Result(exit_status="step_limit", steps=0, messages=messages)
+
+    def add(msg: dict) -> None:
+        messages.append(msg)
+        if on_message:
+            on_message(msg)
+
+    if not messages:
+        add({"role": "user", "content": task})
     for step in range(1, max_steps + 1):
         res.steps = step
         t0 = time.monotonic()
@@ -154,29 +171,33 @@ def run_agent_tools(model, tools: dict, ctx, task: str, max_steps: int = 30) -> 
 
         if not turn.calls:
             if turn.stop_reason == "max_tokens":      # cut off mid-answer: ask it to continue
-                messages.append({"role": "assistant",
-                                 "content": turn.content or [{"type": "text", "text": "(cut off)"}]})
-                messages.append({"role": "user", "content": "Your reply was cut off. Continue."})
+                add({"role": "assistant", "content": turn.content or [{"type": "text", "text": "(cut off)"}]})
+                add({"role": "user", "content": "Your reply was cut off. Continue."})
                 res.events.append(event)
                 continue
-            messages.append({"role": "assistant", "content": turn.content or [{"type": "text", "text": "(empty)"}]})
+            add({"role": "assistant", "content": turn.content or [{"type": "text", "text": "(empty)"}]})
             res.exit_status, res.final_answer = "completed", turn.text
             res.events.append(event)
+            if on_step:
+                on_step(step)
             break
 
-        messages.append({"role": "assistant", "content": turn.content})
+        add({"role": "assistant", "content": turn.content})
         results = []
         for call in turn.calls:
             t1 = time.monotonic()
-            if call.error:
-                from .tools import ToolResult
-                out = ToolResult(call.error, True)
-            else:
-                out = run_tool(tools, ctx, call.name, call.input)
+            before = len(ctx.denials)
+            out = ToolResult(call.error, True) if call.error else run_tool(tools, ctx, call.name, call.input)
+            exec_s = round(time.monotonic() - t1, 3)
+            if getattr(ctx, "audit", None) is not None:
+                from .audit import log_tool_call
+                log_tool_call(ctx, step, call, out, ctx.denials[before:], exec_s)
             event["calls"].append({"name": call.name, "input": _short(call.input), "is_error": out.is_error,
-                                   "exec_s": round(time.monotonic() - t1, 3), "result": _short(out.content, 200)})
+                                   "exec_s": exec_s, "result": _short(out.content, 200)})
             results.append({"type": "tool_result", "tool_use_id": call.id, "content": out.content,
                             "is_error": out.is_error})
-        messages.append({"role": "user", "content": results})
+        add({"role": "user", "content": results})
         res.events.append(event)
+        if on_step:
+            on_step(step)
     return res

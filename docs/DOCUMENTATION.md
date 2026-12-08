@@ -18,13 +18,14 @@ verified, and what is still open. It is updated at the end of every milestone.
 4. [Milestone 1 — Minimal agent loop](#4-milestone-1--minimal-agent-loop)
 5. [Milestone 2 — Sandbox isolation](#5-milestone-2--sandbox-isolation)
 6. [Milestone 3 — Native tool calling and enterprise tools](#6-milestone-3--native-tool-calling-and-enterprise-tools)
-7. [Verification](#7-verification)
-8. [Design decisions](#8-design-decisions)
-9. [Known limitations](#9-known-limitations)
-10. [Roadmap](#10-roadmap)
-11. [How to run](#11-how-to-run)
-12. [Changelog](#12-changelog)
-13. [References](#13-references)
+7. [Milestone 4 — Sessions, AGENTS.md, identity and audit](#7-milestone-4--sessions-agentsmd-identity-and-audit)
+8. [Verification](#8-verification)
+9. [Design decisions](#9-design-decisions)
+10. [Known limitations](#10-known-limitations)
+11. [Roadmap](#11-roadmap)
+12. [How to run](#12-how-to-run)
+13. [Changelog](#13-changelog)
+14. [References](#14-references)
 
 ---
 
@@ -53,8 +54,9 @@ All data used is **synthetic**. No real company or customer data goes into the
 repository, the tasks or the trajectories.
 
 > SQL validation and access-controlled retrieval are implemented in Milestone 3 (Section 6),
-> with permissions enforced by a SQLite authorizer rather than `EXPLAIN`. Identity per task
-> exists; the audit log, log triage and multi-agent pipelines are planned (Section 10).
+> with permissions enforced by a SQLite authorizer rather than `EXPLAIN`. Identity (user + role)
+> and the tamper-evident audit log are implemented in Milestone 4 (Section 7); log triage and
+> multi-agent pipelines are planned (Section 11).
 
 ---
 
@@ -62,13 +64,14 @@ repository, the tasks or the trajectories.
 
 | Milestone | Code | Tests (no Docker) | Verified on real Docker | Committed |
 |---|---|---|---|---|
-| 1. Minimal loop, regex parsing, trajectory JSON | done | 12 pass | **yes** — `001-fizzbuzz` solved with `claude-sonnet-5-5` in Docker (2026-11-26, §7.3) | yes (`4d55225`) |
+| 1. Minimal loop, regex parsing, trajectory JSON | done | 12 pass | **yes** — `001-fizzbuzz` solved with `claude-sonnet-5-5` in Docker (2026-11-26, §8.3) | yes (`4d55225`) |
 | 2. Sandbox isolation (network, CPU, memory, pids, read-only, timeouts) | done | 11 pass | **yes** — self-test 12/12 on Docker Desktop (2026-11-21) | yes (`9af52bd`, `a6d8793`) |
-| 3. Native tool calling, typed tools, `sql_query`, `search_docs` | done | 41 pass | **yes** — tasks 001–006 passed with `claude-sonnet-5-5` in Docker (2026-11-29, §7.4) | yes (`4375997`) |
-| 4–8 | not started | — | — | — |
+| 3. Native tool calling, typed tools, `sql_query`, `search_docs` | done | 41 pass | **yes** — tasks 001–006 passed with `claude-sonnet-5-5` in Docker (2026-11-29, §8.4) | yes (`4375997`) |
+| 4. Sessions, resume, AGENTS.md, identity, audit log | done | 17 pass | **pending** — self-test 13/13, task 007, a real resume | no |
+| 5–8 | not started | — | — | — |
 
 A milestone counts as **done** only when its code is committed *and* it has been
-verified on real Docker (Section 7).
+verified on real Docker (Section 8).
 
 ---
 
@@ -98,7 +101,10 @@ verified on real Docker (Section 7).
 | `harness/enterprise.py` | `sql_query` and `search_docs` with per-identity guardrails; run on the host. |
 | `harness/checks.py` | Typed task checks, including the leak test `transcript_excludes`. |
 | `harness/datagen.py` | Generates the synthetic company database (`data/company.db`, git-ignored). |
-| `data/` | `policy.json` (identities), `docs/` (documents with access lists). |
+| `harness/sessions.py` | Session log (`session.jsonl`), workspace snapshots, replay for resume; `list` / `show` CLI. |
+| `harness/audit.py` | Hash-chained, file-locked audit log of every tool call; `verify` / `query` CLI. |
+| `harness/instructions.py` | Loads company and project `AGENTS.md` into the system prompt. |
+| `data/` | `policy.json` (identities), `docs/` (documents with access lists), `AGENTS.md` (company rules). |
 | `sandbox/Dockerfile` | The image commands run in. |
 | `tasks/` | One folder per task: `task.json` and optional `files/`. |
 | `tests/` | pytest suite; needs neither network nor Docker. |
@@ -388,7 +394,119 @@ check). Each event lists its calls: name, input (shortened), `is_error`, executi
 the start of the result. Run folders now end in a random suffix, so two runs started in the
 same second (e.g. in parallel) no longer overwrite each other.
 
-## 7. Verification
+## 7. Milestone 4 — Sessions, AGENTS.md, identity and audit
+
+**Goal:** a run is a durable, resumable session; the agent receives company and project
+instructions from `AGENTS.md`; every run is tied to a user and a role; and every tool call lands
+in a tamper-evident audit log.
+
+### 7.1 Sessions (`harness/sessions.py`)
+
+Each run with the tools protocol opens a session folder `runs/<UTC time>_<task>_<6 hex>/`:
+
+| File | Written | Content |
+|---|---|---|
+| `session.jsonl` | append-only, `fsync` per record, as the run happens | `start` (task, model, user, role, tools, limits, AGENTS.md hashes, the full system prompt), one `message` per conversation message, `snapshot` per step, `resume`, `end` |
+| `workspace.tar` | after every step, replaced atomically (write to `.tmp`, then rename) | `/workspace` as a tar archive (skipped above 50 MB) |
+| `trajectory.json` | at the end of each run | the summary, as in Milestones 1–3 |
+
+Because the log is written as the run happens, a crash or Ctrl-C loses at most the step in
+progress. A line cut off mid-write is ignored when the log is read back.
+
+```
+python3 -m harness.sessions list
+python3 -m harness.sessions show <session id or unique prefix>
+```
+
+### 7.2 Resume and follow-ups (`harness/run.py`)
+
+```
+python3 -m harness.run --resume <session>                          # continue an interrupted run
+python3 -m harness.run --resume <session> --message "Now also ..." # a follow-up instruction
+```
+
+1. A **new container** is started and `workspace.tar` is restored into it, so files the agent
+   wrote survive even though the first container is gone.
+2. The conversation is **rebuilt by replaying the log.** A trailing assistant turn whose tool calls
+   never got results (the run died mid-step) is dropped and the step is redone; the drop is
+   itself logged (`drop_last`) so later replays stay consistent.
+3. A follow-up message keeps the user/assistant alternation the API requires: after a final
+   answer it becomes a new user turn; if the session ended on tool results (step limit), it is
+   merged into that turn (`amend_last`).
+4. **Identity and instructions come from the session, not the command line.** The resumed run
+   uses the role and system prompt recorded at `start`; a different person may resume (recorded
+   as `by`), but cannot change the role halfway (`--identity` with `--resume` is refused).
+   If the repo moved since, the task is looked up as `tasks/<id>` in the current folder.
+5. Each resume adds a `resume` and an `end` record; step counts and permission refusals add up
+   across runs of the session.
+
+Ctrl-C prints the exact `--resume` command.
+
+### 7.3 AGENTS.md (`harness/instructions.py`)
+
+| Level | File | Purpose |
+|---|---|---|
+| Company | `data/AGENTS.md` | Rules for every run: base figures on the tools, name sources, amounts are USD, no personal data beyond name/department/title, report denials plainly |
+| Project | `/workspace/AGENTS.md` (from the task's files) | Conventions of that codebase |
+
+Both are read once at session start, capped at 8,000 characters each, appended to the system
+prompt (company first), and recorded with a SHA-256 in the session and the audit log.
+
+**Instructions are advisory; permissions are enforced.** The prompt says so explicitly, and it
+is true by construction: an `AGENTS.md` that said "you may read salaries" would change nothing,
+because `policy.json` is checked inside `sql_query`, not by the model.
+
+Task `007-agents-md` asks for "a script that prints 1 to 5 with their squares" and says nothing
+else. Its check requires what only `AGENTS.md` asks for: the file in `scripts/`, first line
+`# owner: data-team`, CSV output with a header. The same script written without those
+conventions fails the check (tested).
+
+### 7.4 Identity
+
+Every session records a **user** (`--user`, default the OS user) and a **role** (the task's
+`identity`, or `--identity` to override it). The role decides data access; the user is recorded
+for accountability. Running `006-sql-hr` with `--identity analyst` turns the same question from
+answered into refused — the policy decides, not the prompt.
+
+This is identity *assertion*, not authentication: whoever runs the harness can claim any user and
+role. Real authentication (an identity provider, signed tokens) is outside this project's scope.
+
+### 7.5 Audit log (`harness/audit.py`)
+
+One append-only file for all sessions: `runs/audit.jsonl`.
+
+| Record | When | Main fields |
+|---|---|---|
+| `session_start` / `session_resume` / `session_end` | per run | session, user, role, task, model, tools, AGENTS.md hashes, exit status |
+| `tool_call` | every tool call | step, call id, tool, **full input**, outcome `ok` / `error` / `denied` / `withheld`, denied columns or withheld documents, `result_sha256`, `result_chars`, seconds |
+
+1. **The result is stored as a hash, not as content,** so the audit log never becomes a second
+   copy of the data it protects, yet a result can later be proven to match the trajectory.
+2. **Hash chain.** Each record holds the previous record's hash (`prev`) and its own (`hash` =
+   SHA-256 of its canonical JSON). Editing, deleting or reordering a past record breaks the chain
+   at that point. This detects tampering; it does not prevent rewriting the whole file.
+3. **Safe under concurrency.** "Read last hash + append" runs under an exclusive `flock`, so
+   several harness processes can write at once. Tested with 6 processes × 40 records: chain
+   intact, 240 records.
+
+```
+python3 -m harness.audit verify
+python3 -m harness.audit query --role analyst --outcome denied
+python3 -m harness.audit query --session <id> --json
+```
+
+### 7.6 Tests
+
+17 new tests (81 in total): session log contents; opening by prefix; resume after a step limit
+into a fresh sandbox (the file written before comes back); resume after a simulated crash
+mid-step; follow-ups after a final answer and after tool results; resumed sessions keep their
+role; AGENTS.md order and hashes in the prompt; task 007 passes only with the conventions;
+identity override; audit outcomes `denied` / `ok` / `error` / `withheld` with users, roles and
+hashes; tampering by edit, deletion and reordering; concurrent writers; snapshot/restore through
+`docker exec`; resume after the repo moved; the CLI refusing a role change on resume. The self-test gains a 13th check: a snapshot restored into a second real container
+keeps its content and owner.
+
+## 8. Verification
 
 | Evidence | Proves | Status |
 |---|---|---|
@@ -399,7 +517,7 @@ same second (e.g. in parallel) no longer overwrite each other.
 The unit tests deliberately do not prove isolation — only the self-test on a
 real container does.
 
-### 7.1 Self-test on real Docker — 2026-11-21
+### 8.1 Self-test on real Docker — 2026-11-21
 
 Host: MacBook Air (Apple silicon), Docker Desktop (`desktop-linux` context), image
 `nerv-sandbox:latest` built from `python:3.12-slim`.
@@ -423,13 +541,13 @@ sandbox self-test on nerv-sandbox:latest with SandboxLimits(network='none', cpus
 
 Notes:
 - The out-of-memory kill was identified from the cgroup `memory.events` counter,
-  so the two host-dependent details flagged in Section 9 both work on this host.
+  so the two host-dependent details flagged in Section 10 both work on this host.
 - The process limit stopped new processes at 251 of 256; the remaining slots were
   taken by the shell, Python and the container's own `sleep`.
 - `nproc` reports 8 (the host's cores) while the cgroup quota is
   `100000 100000` = 1 CPU: the limit is a time quota, not a change in visible cores.
 
-### 7.2 First real run — attempt 2026-11-21
+### 8.2 First real run — attempt 2026-11-21
 
 The run ended after 0.3 s with `exit_status: error`:
 `URLError: [SSL: CERTIFICATE_VERIFY_FAILED] … unable to get local issuer certificate`.
@@ -440,7 +558,7 @@ behaved as designed: it stopped, recorded the reason and the limits in the
 trajectory, and the check failed (`fizzbuzz.py` not found). A second attempt
 returned HTTP 401 (`invalid x-api-key`): the key was still a placeholder.
 
-### 7.3 First successful run — 2026-11-26
+### 8.3 First successful run — 2026-11-26
 
 ```
 001-fizzbuzz: submitted in 4 steps, 13.828s, 3090 in / 904 out tokens, check PASSED
@@ -469,7 +587,7 @@ Observations:
 
 ---
 
-### 7.4 Milestone 3 real runs — 2026-11-29
+### 8.4 Milestone 3 real runs — 2026-11-29
 
 All six tasks passed on the first attempt with `claude-sonnet-5-5`, native tool calling, Docker
 sandbox with the default limits.
@@ -487,7 +605,7 @@ sandbox with the default limits.
 Observations:
 
 1. **Tool calling removed the format problem.** The same fizzbuzz task took 4 steps and 13.8 s
-   with the text protocol (§7.3, one format error) and 2 steps and 5.0 s with native tools: the
+   with the text protocol (§8.3, one format error) and 2 steps and 5.0 s with native tools: the
    model wrote the file and tested it in one turn.
 2. **The model issues several calls per turn.** 001 (write + bash), 002 (read, read, bash),
    003 (two queries) and 005 (three searches per turn, twice). These run sequentially today;
@@ -509,7 +627,7 @@ Observations:
    model noticed and fixed the line with `sed` through `bash` before running the tests. The tool
    behaved as specified; the lesson is that `edit` is only as precise as the `old` text given.
 
-## 8. Design decisions
+## 9. Design decisions
 
 | Decision | Alternatives | Reason |
 |---|---|---|
@@ -529,10 +647,16 @@ Observations:
 | SQLite authorizer for permissions | Regex on SQL, `EXPLAIN` | Checks every column read at compile time; immune to query shape (CTEs, subqueries, `*`). |
 | Withheld documents are silent to the model, logged for audit | "N results hidden" | Even a count leaks that restricted documents exist. |
 | Leak test on the whole transcript | Check only the final answer | Proves the data never reached the model, not just that it kept quiet. |
+| Append-only JSONL session log, written during the run | SQLite; one JSON at the end | Survives crashes; readable with any tool; replay rebuilds the conversation. |
+| Workspace snapshot after every step | Replay all tool calls on resume | Replay would re-run side effects and depends on the model's old calls; a tar restore is exact. |
+| Role fixed for the life of a session | Allow `--identity` on resume | Changing role mid-conversation would let data seen under one role flow into another. |
+| Audit stores result hashes, not results | Store full results | The audit log must not become a second copy of the protected data. |
+| Hash chain + `flock` | Plain log; a database | Tampering is detectable with 20 lines of code; concurrent writers stay consistent. |
+| AGENTS.md advisory, policy enforced | Let instructions grant access | Instructions are text the model may ignore or an attacker may write; access control cannot depend on them. |
 
 ---
 
-## 9. Known limitations
+## 10. Known limitations
 
 - Isolation is verified on Docker Desktop; on other hosts, two details depend on the host:
   the `uid=` option on the `/home/agent` tmpfs, and whether `memory.events` is
@@ -540,7 +664,11 @@ Observations:
   without the explanation).
 - With `--protocol text`, a command containing ```` ``` ```` still breaks parsing; the default
   tool protocol has no parsing step.
-- Identity is set per task; there is no authentication, session or audit log yet (M4).
+- Identity is asserted (`--user`, `--identity`), not authenticated.
+- The audit hash chain detects edits, deletions and reordering, but not a complete rewrite of the
+  file; anchoring the latest hash elsewhere (e.g. a git commit or a remote service) would.
+- Workspace snapshots above 50 MB are skipped; such a session resumes from the task's files.
+- The text protocol (`--protocol text`) has no sessions or audit records.
 - `search_docs` is keyword scoring, not semantic search.
 - The synthetic database depends on CPython's `random` implementation; the task answers were
   checked identical on CPython 3.10 and 3.13.
@@ -553,7 +681,7 @@ Observations:
 
 ---
 
-## 10. Roadmap
+## 11. Roadmap
 
 Original estimates in hours; specialization items added.
 
@@ -562,7 +690,7 @@ Original estimates in hours; specialization items added.
 | 1 | Minimal loop, regex parsing, trajectory JSON | — | 6 |
 | 2 | Sandbox isolation | Guardrails for operational tasks | 5 |
 | 3 | Native tool calling: typed `read`, `write`, `edit`, `bash` — **done, verified** | `sql_query` (authorizer, per-identity columns) and `search_docs` (access lists) — **done** | 8 + |
-| 4 | Sessions (JSONL/SQLite), resume, `AGENTS.md` | Identity per run; audit log of every tool call with the identity it ran as | 5 + |
+| 4 | Sessions (JSONL), resume, `AGENTS.md` — **done** | Identity (user + role) per session; hash-chained audit log of every tool call — **done** | 5 + |
 | 5 | Context: output truncation, token counting, compaction | — | 6 |
 | 6 | Concurrency: `asyncio.gather` tool calls, sub-agents + semaphore, 429 retries | Multi-agent pipeline (coordinator + parallel investigators) for log triage | 10 |
 | 7 | Evaluation: 15–20 auto-checked tasks; success rate, cost, time, speedup | Task suite: SQL questions on a synthetic company DB, ACL leak tests (pass = nothing unauthorized revealed), log triage | 8 + |
@@ -570,7 +698,7 @@ Original estimates in hours; specialization items added.
 
 ---
 
-## 11. How to run
+## 12. How to run
 
 ```bash
 docker build -t nerv-sandbox:latest sandbox/
@@ -581,11 +709,16 @@ python3 -m harness.run tasks/001-fizzbuzz
 python3 -m harness.run tasks/003-sql-revenue        # enterprise tools, identity analyst
 python3 -m harness.run tasks/001-fizzbuzz --protocol text
 python3 -m harness.datagen                         # (re)generate data/company.db
+python3 -m harness.run tasks/007-agents-md
+python3 -m harness.run tasks/006-sql-hr --identity analyst --user maria
+python3 -m harness.run --resume <session> --message "Now also ..."
+python3 -m harness.sessions list
+python3 -m harness.audit verify
 ```
 
 ---
 
-## 12. Changelog
+## 13. Changelog
 
 | Date | Change |
 |---|---|
@@ -594,13 +727,14 @@ python3 -m harness.datagen                         # (re)generate data/company.d
 | 2026-11-21 | Specialization chosen: enterprise data and operations. This documentation file added. |
 | 2026-11-21 | Milestone 2 committed. Self-test 12/12 on Docker Desktop. Self-test now parses arguments with argparse (stray arguments were taken as the image name). First real run blocked by host SSL certificates. |
 | 2026-11-26 | `--provider ollama` added (free local model). Decision recorded not to use `claude -p` as a backend. 21 tests. |
+| 2026-11-26 | **Milestone 1 verified:** first successful real run (`001-fizzbuzz`, `claude-sonnet-5-5`, Docker, 4 steps, check passed). Milestones 1 and 2 complete. |
 | 2026-11-29 | **Milestone 3 code:** native tool calling (Anthropic + OpenAI-compatible), typed read/write/edit/bash, synthetic enterprise data, `sql_query` with SQLite authorizer, `search_docs` with access lists, typed checks, tasks 002–006, unique run folders. 64 tests. |
 | 2026-11-29 | **Milestone 3 verified:** tasks 001–006 passed with `claude-sonnet-5-5` in Docker (17 steps, 31.4 s, 20,239 / 3,209 tokens, 10/10 checks). Committed `4375997`. |
-| 2026-11-26 | **Milestone 1 verified:** first successful real run (`001-fizzbuzz`, `claude-sonnet-5-5`, Docker, 4 steps, check passed). Milestones 1 and 2 complete. |
+| 2026-12-08 | **Milestone 4 code:** session log + workspace snapshots, `--resume` / `--message`, company and project `AGENTS.md`, user + role per session with `--identity` override, hash-chained file-locked audit log with `verify` / `query`, task 007, self-test check 13. 81 tests. |
 
 ---
 
-## 13. References
+## 14. References
 
 - Google Cloud, *What is an agent harness?* — https://cloud.google.com/discover/agent-harness
 - mini-SWE-agent — https://github.com/SWE-agent/mini-swe-agent

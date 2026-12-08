@@ -43,6 +43,10 @@ class ToolContext:
     enterprise: Any = None          # enterprise.EnterpriseData, when the task uses those tools
     cmd_timeout: int = 60
     denials: list[dict] = field(default_factory=list)   # permission refusals, for checks and the trajectory
+    # Milestone 4: who is acting, and where tool calls are recorded
+    user: str | None = None
+    session_id: str | None = None
+    audit: Any = None               # audit.AuditLog, or None
 
 
 # ---------------------------------------------------------------- validation

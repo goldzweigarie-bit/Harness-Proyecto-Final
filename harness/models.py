@@ -199,9 +199,11 @@ class ScriptedModel:
         self.name = "scripted"
         self.replies = list(replies)
         self.seen: list[list[dict]] = []   # the messages each query_tools call received
+        self.systems: list[str] = []        # the system prompt each call received
 
     def query_tools(self, system, messages, tools) -> Turn:
         self.seen.append(json.loads(json.dumps(messages)))
+        self.systems.append(system)
         r = self.replies.pop(0) if self.replies else {"text": "done"}
         calls = [ToolCall(f"toolu_{i}_{len(self.seen)}", n, a) for i, (n, a) in enumerate(r.get("calls", []))]
         return Turn(r.get("text", ""), calls, "tool_use" if calls else "end_turn", _usage(),

@@ -14,6 +14,13 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
+def dir_to_tar(src_dir: str) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        tar.add(src_dir, arcname=".")
+    return buf.getvalue()
+
+
 TIMEOUT_RC = 124  # same code GNU `timeout` uses
 OOM_RC = 137      # 128 + SIGKILL, what the kernel OOM killer leaves behind
 
@@ -112,18 +119,27 @@ class DockerSandbox:
         return None
 
     def copy_in(self, src_dir: str):
-        """Copy a directory's contents into /workspace, owned by the agent user.
+        """Copy a directory's contents into /workspace, owned by the agent user."""
+        self.restore(dir_to_tar(src_dir))
 
-        Streams a tar archive into `tar -x` running *as the agent*, so the files belong to
-        it without needing CAP_CHOWN (which --cap-drop ALL removes, even from root)."""
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w") as tar:
-            tar.add(src_dir, arcname=".")
+    def restore(self, tar_bytes: bytes):
+        """Unpack a tar archive into /workspace.
+
+        Streams it into `tar -x` running *as the agent*, so the files belong to it without
+        needing CAP_CHOWN (which --cap-drop ALL removes, even from root)."""
         p = subprocess.run(["docker", "exec", "-i", "-w", self.workdir, self.name,
                             "tar", "-x", "--no-same-owner", "-f", "-"],
-                           input=buf.getvalue(), capture_output=True)
+                           input=tar_bytes, capture_output=True)
         if p.returncode != 0:
             raise RuntimeError(f"copy into sandbox failed: {p.stderr.decode(errors='replace').strip()}")
+
+    def snapshot(self) -> bytes:
+        """The whole of /workspace as a tar archive (Milestone 4: lets a session resume later)."""
+        p = subprocess.run(["docker", "exec", "-w", self.workdir, self.name, "tar", "-c", "-f", "-", "."],
+                           capture_output=True, timeout=120)
+        if p.returncode != 0:
+            raise RuntimeError(f"snapshot failed: {p.stderr.decode(errors='replace').strip()}")
+        return p.stdout
 
     def close(self):
         subprocess.run(["docker", "rm", "-f", "-v", self.name], capture_output=True)
@@ -157,6 +173,13 @@ class LocalSandbox:
 
     def copy_in(self, src_dir: str):
         shutil.copytree(src_dir, self.workdir, dirs_exist_ok=True)
+
+    def restore(self, tar_bytes: bytes):
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as tar:
+            tar.extractall(self.workdir, filter="data")
+
+    def snapshot(self) -> bytes:
+        return dir_to_tar(self.workdir)
 
     def close(self):
         shutil.rmtree(self.workdir, ignore_errors=True)

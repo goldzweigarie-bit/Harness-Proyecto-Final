@@ -27,6 +27,7 @@ class Task:
     max_steps: int = 30
     tools: list[str] = field(default_factory=lambda: list(DEFAULT_TOOLS))
     identity: str | None = None
+    path: Path | None = None
 
     @property
     def check(self) -> str | None:
@@ -52,4 +53,5 @@ def load_task(path: str | Path) -> Task:
         max_steps=spec.get("max_steps", 30),
         tools=spec.get("tools", list(DEFAULT_TOOLS)),
         identity=spec.get("identity"),
+        path=path.resolve(),
     )

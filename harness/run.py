@@ -3,11 +3,15 @@
     python -m harness.run tasks/001-fizzbuzz                       # native tool calling (default)
     python -m harness.run tasks/001-fizzbuzz --protocol text       # Milestone 1 text protocol
     python -m harness.run tasks/001-fizzbuzz --provider openai --model gpt-4.1-mini
+    python -m harness.run tasks/006-sql-hr --identity analyst      # same task, another role
+    python -m harness.run --resume <session>                       # continue an interrupted session
+    python -m harness.run --resume <session> --message "Now also ..."   # follow-up instruction
 """
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 import uuid
@@ -15,18 +19,22 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .agent import run_agent, run_agent_tools
+from .agent import run_agent, run_agent_tools, tools_system_prompt
+from .audit import AuditLog
 from .checks import evaluate
+from .instructions import COMPANY_FILE, load_instructions, with_instructions
 from .models import get_model
 from .sandbox import DockerSandbox, LocalSandbox, SandboxLimits
+from .sessions import Session
 from .tasks import load_task
 from .tools import GENERAL_TOOLS, ToolContext
 
 ENTERPRISE = {"sql_query", "search_docs"}
 
 
-def build_tools(task, enterprise_data=None) -> dict:
+def build_tools(task, enterprise_data=None, identity: str | None = None) -> dict:
     """The tool set a task asks for. Enterprise tools need an identity and the enterprise data."""
+    identity = identity or task.identity
     tools = {}
     unknown = set(task.tools) - set(GENERAL_TOOLS) - ENTERPRISE
     if unknown:
@@ -35,37 +43,22 @@ def build_tools(task, enterprise_data=None) -> dict:
         if name in GENERAL_TOOLS:
             tools[name] = GENERAL_TOOLS[name]
     if ENTERPRISE & set(task.tools):
-        if not task.identity:
+        if not identity:
             raise ValueError(f"task {task.id}: enterprise tools need an `identity`")
         from .enterprise import EnterpriseData, enterprise_tools
         data = enterprise_data or EnterpriseData()
-        tools.update({k: v for k, v in enterprise_tools(data, task.identity).items() if k in task.tools})
+        tools.update({k: v for k, v in enterprise_tools(data, identity).items() if k in task.tools})
     return tools
 
 
-def run_task(task, model, sandbox, runs_dir: Path = Path("runs"), cmd_timeout: int = 60,
-             protocol: str = "tools", enterprise_data=None) -> dict:
-    started = datetime.now(timezone.utc)
-    t0 = time.monotonic()
-    if task.files_dir:
-        sandbox.copy_in(str(task.files_dir))
-    ctx = ToolContext(sandbox=sandbox, identity=task.identity, cmd_timeout=cmd_timeout)
-    if protocol == "tools":
-        tools = build_tools(task, enterprise_data)
-        res = run_agent_tools(model, tools, ctx, task.instruction, max_steps=task.max_steps)
-    elif protocol == "text":
-        if ENTERPRISE & set(task.tools):
-            raise ValueError(f"task {task.id} needs enterprise tools, which only the tools protocol offers")
-        tools = {"bash": None}
-        res = run_agent(model, sandbox, task.instruction, max_steps=task.max_steps, cmd_timeout=cmd_timeout)
-    else:
-        raise ValueError(f"unknown protocol {protocol!r}")
-    passed, results = evaluate(task.checks, sandbox, res.final_answer, res.messages, ctx.denials, timeout=cmd_timeout)
+def _summary_traj(task, model, sandbox, protocol, identity, user, tools, started, t0, res, passed, results,
+                  denials, messages, extra=None) -> dict:
     traj = {
         "task_id": task.id,
         "model": getattr(model, "name", "?"),
         "protocol": protocol,
-        "identity": task.identity,
+        "user": user,
+        "identity": identity,
         "tools": list(tools),
         "sandbox": type(sandbox).__name__,
         "limits": asdict(sandbox.limits) if hasattr(sandbox, "limits") else None,
@@ -77,21 +70,151 @@ def run_task(task, model, sandbox, runs_dir: Path = Path("runs"), cmd_timeout: i
         "usage": res.usage,
         "final_answer": res.final_answer,
         "check": {"passed": passed, "results": results},
-        "denials": ctx.denials,
+        "denials": denials,
         "events": res.events,
-        "messages": res.messages,
+        "messages": messages,
     }
-    # a random suffix keeps two runs started in the same second (e.g. in parallel) from overwriting each other
-    out_dir = runs_dir / f"{started.strftime('%Y%m%dT%H%M%SZ')}_{task.id}_{uuid.uuid4().hex[:6]}"
+    traj.update(extra or {})
+    return traj
+
+
+def _write(traj: dict, out_dir: Path) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "trajectory.json").write_text(json.dumps(traj, indent=2, ensure_ascii=False))
     traj["path"] = str(out_dir / "trajectory.json")
     return traj
 
 
+def run_task(task, model, sandbox, runs_dir: Path = Path("runs"), cmd_timeout: int = 60,
+             protocol: str = "tools", enterprise_data=None, *, identity: str | None = None,
+             user: str | None = None, audit: AuditLog | None = None,
+             company_instructions: Path | None = COMPANY_FILE, announce=None) -> dict:
+    """Run a task from the start. With the tools protocol this opens a session (Milestone 4):
+    every message goes to runs/<session>/session.jsonl as it happens, the workspace is saved
+    after each step, and every tool call goes to the audit log."""
+    started = datetime.now(timezone.utc)
+    t0 = time.monotonic()
+    runs_dir = Path(runs_dir)
+    identity = identity or task.identity
+    if task.files_dir:
+        sandbox.copy_in(str(task.files_dir))
+
+    if protocol == "text":   # Milestone 1 protocol: no sessions, kept for comparison
+        if ENTERPRISE & set(task.tools):
+            raise ValueError(f"task {task.id} needs enterprise tools, which only the tools protocol offers")
+        res = run_agent(model, sandbox, task.instruction, max_steps=task.max_steps, cmd_timeout=cmd_timeout)
+        passed, results = evaluate(task.checks, sandbox, res.final_answer, res.messages, [], timeout=cmd_timeout)
+        traj = _summary_traj(task, model, sandbox, protocol, identity, user, ["bash"], started, t0, res, passed,
+                             results, [], res.messages)
+        stamp = started.strftime("%Y%m%dT%H%M%SZ")
+        return _write(traj, runs_dir / f"{stamp}_{task.id}_{uuid.uuid4().hex[:6]}")
+    if protocol != "tools":
+        raise ValueError(f"unknown protocol {protocol!r}")
+
+    tools = build_tools(task, enterprise_data, identity)
+    instructions = load_instructions(sandbox, company_instructions)
+    system = with_instructions(tools_system_prompt(identity), instructions)
+    session = Session.create(runs_dir, task.id, {
+        "task_id": task.id, "task_path": str(task.path) if task.path else None, "model": getattr(model, "name", "?"),
+        "protocol": protocol, "user": user, "role": identity, "tools": list(tools), "max_steps": task.max_steps,
+        "sandbox": type(sandbox).__name__, "limits": asdict(sandbox.limits) if hasattr(sandbox, "limits") else None,
+        "instructions": [{k: i[k] for k in ("source", "sha256")} for i in instructions], "system": system,
+    })
+    if announce:
+        announce(session)
+    if audit:
+        audit.append({"event": "session_start", "session": session.id, "user": user, "role": identity,
+                      "task": task.id, "model": getattr(model, "name", "?"), "tools": list(tools),
+                      "instructions": [{k: i[k] for k in ("source", "sha256")} for i in instructions]})
+    ctx = ToolContext(sandbox=sandbox, identity=identity, cmd_timeout=cmd_timeout, user=user,
+                      session_id=session.id, audit=audit)
+    res = run_agent_tools(model, tools, ctx, task.instruction, max_steps=task.max_steps, system=system,
+                          on_message=session.message, on_step=lambda step: session.save_workspace(sandbox, step))
+    return _finish(session, task, model, sandbox, protocol, identity, user, tools, started, t0, res, ctx,
+                   audit, ctx.denials, cmd_timeout)
+
+
+def _finish(session, task, model, sandbox, protocol, identity, user, tools, started, t0, res, ctx, audit,
+            all_denials, cmd_timeout) -> dict:
+    passed, results = evaluate(task.checks, sandbox, res.final_answer, res.messages, all_denials, timeout=cmd_timeout)
+    session.append({"type": "end", "exit_status": res.exit_status, "error": res.error, "steps": res.steps,
+                    "usage": res.usage, "passed": passed, "final_answer": res.final_answer, "denials": ctx.denials})
+    if audit:
+        audit.append({"event": "session_end", "session": session.id, "user": user, "role": identity,
+                      "exit_status": res.exit_status, "steps": res.steps, "passed": passed})
+    traj = _summary_traj(task, model, sandbox, protocol, identity, user, tools, started, t0, res, passed, results,
+                         all_denials, res.messages,
+                         {"session": session.id, "session_steps": session.steps_used(),
+                          "instructions": session.start_record().get("instructions", [])})
+    return _write(traj, session.dir)
+
+
+def resume_session(session_id: str, model, sandbox, runs_dir: Path = Path("runs"), *, message: str | None = None,
+                   max_steps: int | None = None, cmd_timeout: int = 60, enterprise_data=None,
+                   user: str | None = None, audit: AuditLog | None = None) -> dict:
+    """Continue a session in a fresh container: restore its workspace, rebuild the conversation
+    from the log, and keep going. `message` adds a follow-up instruction from the user.
+
+    The role and the system prompt (with its AGENTS.md text) come from the session, not from
+    the command line: a session cannot change identity halfway through."""
+    started = datetime.now(timezone.utc)
+    t0 = time.monotonic()
+    session = Session.open(Path(runs_dir), session_id)
+    start = session.start_record()
+    task_path = Path(start.get("task_path") or "")
+    if not (task_path / "task.json").exists():          # the repo moved since: look in ./tasks
+        task_path = Path("tasks") / start["task_id"]
+    if not (task_path / "task.json").exists():
+        raise ValueError(f"session {session.id}: task {start['task_id']} not found; it cannot be resumed")
+    task = load_task(task_path)
+    identity, system = start.get("role"), start["system"]
+
+    msgs = session.messages()
+    if Session.dangling(msgs):
+        session.append({"type": "drop_last", "reason": "tool calls without results (run died mid-step)"})
+        msgs.pop()
+    last = msgs[-1] if msgs else None
+    if message:
+        if last and last["role"] == "user":        # keep user/assistant alternation: merge into it
+            content = last["content"]
+            merged = (content + "\n\n" + message) if isinstance(content, str) \
+                else content + [{"type": "text", "text": message}]
+            msgs[-1] = {"role": "user", "content": merged}
+            session.append({"type": "amend_last", "message": msgs[-1]})
+        else:
+            msgs.append({"role": "user", "content": message})
+            session.message(msgs[-1])
+    elif last and last["role"] == "assistant":
+        raise ValueError(f"session {session.id} already finished ({session.status()}); "
+                         "pass --message to give it a follow-up instruction")
+
+    if session.workspace.exists():
+        sandbox.restore(session.workspace.read_bytes())
+    elif task.files_dir:
+        sandbox.copy_in(str(task.files_dir))
+    tools = build_tools(task, enterprise_data, identity)
+    session.append({"type": "resume", "by": user, "model": getattr(model, "name", "?"), "message": message})
+    if audit:
+        audit.append({"event": "session_resume", "session": session.id, "user": user, "role": identity,
+                      "model": getattr(model, "name", "?"), "message": message})
+    ctx = ToolContext(sandbox=sandbox, identity=identity, cmd_timeout=cmd_timeout, user=user,
+                      session_id=session.id, audit=audit)
+    res = run_agent_tools(model, tools, ctx, max_steps=max_steps or task.max_steps, system=system, messages=msgs,
+                          on_message=session.message, on_step=lambda step: session.save_workspace(sandbox, step))
+    previous = session.denials()
+    return _finish(session, task, model, sandbox, "tools", identity, user, tools, started, t0, res, ctx, audit,
+                   previous + ctx.denials, cmd_timeout)
+
+
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Run one task with the NERV harness")
-    ap.add_argument("task", help="path to a task directory, e.g. tasks/001-fizzbuzz")
+    ap = argparse.ArgumentParser(description="Run one task with the NERV harness, or resume a session")
+    ap.add_argument("task", nargs="?", help="path to a task directory, e.g. tasks/001-fizzbuzz")
+    ap.add_argument("--resume", metavar="SESSION", help="continue a session (id or unique prefix)")
+    ap.add_argument("--message", help="with --resume: a follow-up instruction")
+    ap.add_argument("--steps", type=int, help="with --resume: step budget for this continuation")
+    ap.add_argument("--identity", help="role for company data (analyst, hr, admin); overrides the task's")
+    ap.add_argument("--user", default=os.environ.get("USER") or "unknown", help="who is running this (audit log)")
+    ap.add_argument("--runs", default="runs", help="folder for sessions and the audit log")
     ap.add_argument("--provider", default="anthropic", choices=["anthropic", "openai", "ollama"])
     ap.add_argument("--model", default=None)
     ap.add_argument("--protocol", default="tools", choices=["tools", "text"],
@@ -104,15 +227,41 @@ def main(argv=None):
     ap.add_argument("--pids", type=int, default=256)
     ap.add_argument("--network", default="none", help='"none" (default) or "bridge" to allow network')
     args = ap.parse_args(argv)
+    if bool(args.task) == bool(args.resume):
+        ap.error("give either a task directory or --resume SESSION")
+    if args.resume and (args.identity or args.protocol != "tools"):
+        ap.error("--resume keeps the session's role and protocol; --identity/--protocol cannot change them")
+    if not args.resume and (args.message or args.steps):
+        ap.error("--message and --steps only apply with --resume")
 
-    task = load_task(args.task)
     model = get_model(args.provider, args.model)
     limits = SandboxLimits(network=args.network, cpus=args.cpus, memory=args.memory, pids=args.pids)
+    runs = Path(args.runs)
+    audit = AuditLog(runs / "audit.jsonl")
+    current = {}
+
+    def announce(session):
+        current["id"] = session.id
+        print(f"session: {session.id}", file=sys.stderr)
+
     sandbox = LocalSandbox() if args.local else DockerSandbox(image=args.image, limits=limits)
-    with sandbox:
-        traj = run_task(task, model, sandbox, cmd_timeout=args.timeout, protocol=args.protocol)
+    try:
+        with sandbox:
+            if args.resume:
+                current["id"] = args.resume
+                traj = resume_session(args.resume, model, sandbox, runs, message=args.message, max_steps=args.steps,
+                                      cmd_timeout=args.timeout, user=args.user, audit=audit)
+            else:
+                traj = run_task(load_task(args.task), model, sandbox, runs, cmd_timeout=args.timeout,
+                                protocol=args.protocol, identity=args.identity, user=args.user, audit=audit,
+                                announce=announce)
+    except KeyboardInterrupt:
+        if current.get("id"):
+            print(f"\ninterrupted; session saved. Continue with: python3 -m harness.run --resume {current['id']}",
+                  file=sys.stderr)
+        return 130
     u = traj["usage"]
-    print(f"{task.id}: {traj['exit_status']} in {traj['steps']} steps, {traj['wall_s']}s, "
+    print(f"{traj['task_id']}: {traj['exit_status']} in {traj['steps']} steps, {traj['wall_s']}s, "
           f"{u['input_tokens']} in / {u['output_tokens']} out tokens, "
           f"check {'PASSED' if traj['check']['passed'] else 'FAILED'}")
     for r in traj["check"]["results"]:
@@ -123,6 +272,8 @@ def main(argv=None):
         print(f"  permission refusals: {len(traj['denials'])}")
     if traj["final_answer"]:
         print(f"answer: {traj['final_answer'][:500]}")
+    if traj.get("session"):
+        print(f"session: {traj['session']}  (python3 -m harness.sessions show {traj['session']})")
     print(f"trajectory: {traj['path']}")
     return 0 if traj["check"]["passed"] else 1
 

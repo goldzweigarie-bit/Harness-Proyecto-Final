@@ -86,6 +86,15 @@ def main(argv=None) -> int:
         rc, out = sb.execute("nproc; cat /sys/fs/cgroup/cpu.max 2>/dev/null")
         results.append(check("CPU quota set", "100000" in out, " ".join(out.split())))
 
+        # Milestone 4: resume restores a workspace snapshot into a NEW container
+        sb.execute("mkdir -p keep && echo saved > keep/state.txt")
+        snap = sb.snapshot()
+        with DockerSandbox(image=image, limits=limits) as sb2:
+            sb2.restore(snap)
+            rc, out = sb2.execute("cat keep/state.txt && stat -c %U keep/state.txt")
+        results.append(check("snapshot restores into a new container", rc == 0 and out.split() == ["saved", "agent"],
+                             " ".join(out.split())))
+
     passed = sum(results)
     print(f"{passed}/{len(results)} checks passed")
     return 0 if passed == len(results) else 1

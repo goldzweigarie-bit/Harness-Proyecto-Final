@@ -116,3 +116,16 @@ def test_file_tools_through_docker_exec(fake_docker):
         assert "a = 'y'" in run_tool(GENERAL_TOOLS, ctx, "read", {"path": "/workspace/d/f.py"}).content
     log = (fake_docker / "log").read_text()
     assert "exec -i -w /workspace" in log and "timeout -k 5 60 cat -- d/f.py" in log
+
+
+def test_snapshot_and_restore_through_docker(fake_docker):
+    """Milestone 4: the workspace leaves as a tar from `tar -c` and comes back through `tar -x` as the agent."""
+    with DockerSandbox() as sb:
+        sb.execute("mkdir -p d && echo kept > d/f.txt")
+        data = sb.snapshot()
+    (fake_docker / "ws" / "d" / "f.txt").unlink()           # the fake shares one folder: empty it
+    with DockerSandbox() as sb2:
+        sb2.restore(data)
+        assert sb2.execute("cat d/f.txt")[1] == "kept\n"
+    log = (fake_docker / "log").read_text()
+    assert "tar -c -f - ." in log and "tar -x --no-same-owner -f -" in log
