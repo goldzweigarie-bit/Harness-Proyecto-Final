@@ -69,7 +69,7 @@ repository, the tasks or the trajectories.
 | 2. Sandbox isolation (network, CPU, memory, pids, read-only, timeouts) | done | 11 pass | **yes** — self-test 12/12 on Docker Desktop (2026-11-21) | yes (`9af52bd`, `a6d8793`) |
 | 3. Native tool calling, typed tools, `sql_query`, `search_docs` | done | 41 pass | **yes** — tasks 001–006 passed with `claude-sonnet-5-5` in Docker (2026-11-29, §9.4) | yes (`4375997`) |
 | 4. Sessions, resume, AGENTS.md, identity, audit log | done | 17 pass | **yes** — self-test 13/13, task 007, two resumes, audit chain verified (2026-12-08, §9.5) | yes (`0612099`) |
-| 5. Context: token accounting, prompt caching, output spilling, compaction | done | 16 pass | **pending** — task 008, a run with a small `--context-window` | no |
+| 5. Context: token accounting, prompt caching, output spilling, compaction | done | 16 pass | **yes** — task 008 passed 3/3, prompt caching −59% to −81% input cost, two compactions in a real run (2026-12-08, §9.6) | yes (`133eb90`) |
 | 6–8 | not started | — | — | — |
 
 A milestone counts as **done** only when its code is committed *and* it has been
@@ -786,6 +786,53 @@ Observations:
 4. **Identity is asserted:** the user recorded is the OS account of the machine
    (`claudio-molinillo`) because `--user` was not given. On a shared machine, pass `--user`.
 
+### 9.6 Milestone 5 verification — 2026-12-08
+
+Host: HP Z1 (Ubuntu 26.04, Docker Engine 29.10.1); model `claude-sonnet-5-5`; task
+`008-log-triage` (26,875-line log). All three runs passed every check: E4031, 395 times, mostly
+from payments (328), peak 14:12 UTC (50), `triage.md` written, log unchanged.
+
+| Run | Steps | Wall (s) | Largest prompt | Uncached input | Cache written | Cache read | Output | Compactions |
+|---|---|---|---|---|---|---|---|---|
+| default (window 200,000) | 5 | 12.7 | 3,552 | 12 | 3,550 | 9,634 | 1,342 | 0 |
+| `--context-window 20000 --keep-turns 2` | 6 | 14.6 | 3,665 | 14 | 1,245 | 15,069 | 1,547 | 0 |
+| `--context-window 4000 --keep-turns 1 --max-result-chars 2000` | 6 | — | ~3,340 projected | — | — | — | — | 2 |
+
+**Prompt caching.** Input cost relative to no caching (uncached × 1 + cache writes × 1.25 +
+cache reads × 0.1, over all prompt tokens):
+
+| Run | Prompt tokens | Without cache | With cache | Saving |
+|---|---|---|---|---|
+| default | 13,196 | 13,196 | 5,413 | 59% |
+| window 20,000 | 16,328 | 16,328 | 3,077 | 81% |
+
+The second run wrote only 1,245 tokens to the cache because the system prompt and tool
+definitions were still cached from the first run, 13 seconds earlier: the cache works across runs,
+not only across the steps of one run.
+
+**Compaction with a real model** (third run, limit 0.75 × 4,000 = 3,000 tokens), from
+`sessions show`:
+
+```
+[compact] step 4: 4 messages -> model summary (1938 chars); prompt ~3009 tokens > limit 3000
+[compact] step 6: 4 messages -> model summary (1936 chars); prompt ~3339 tokens > limit 3000
+[end] completed  steps 6  check PASSED
+```
+
+After each compaction the model continued from the summary and its last turn only, re-checked one
+figure, wrote `triage.md` and answered correctly.
+
+Observations:
+
+1. **The agent worked with tools, not by reading.** In every run it counted with `grep`, `cut`,
+   `sort` and `uniq -c` and never printed the log; prompts stayed under 3,700 tokens for a 2.8 MB
+   input. This is why compaction only triggered with an artificially small window.
+2. **Output saving was not exercised by the real model:** it limited its own output with `head`.
+   It is covered by the unit tests (§8.6).
+3. **The model noticed a data quirk.** The generator writes its last line just after midnight
+   (`2026-12-08T00:00:00.962Z`); the model found it and excluded it. It is an INFO line, so the
+   expected answers are unaffected.
+
 ## 10. Design decisions
 
 | Decision | Alternatives | Reason |
@@ -863,7 +910,7 @@ Original estimates in hours; specialization items added.
 | 2 | Sandbox isolation | Guardrails for operational tasks | 5 |
 | 3 | Native tool calling: typed `read`, `write`, `edit`, `bash` — **done, verified** | `sql_query` (authorizer, per-identity columns) and `search_docs` (access lists) — **done** | 8 + |
 | 4 | Sessions (JSONL), resume, `AGENTS.md` — **done, verified** | Identity (user + role) per session; hash-chained audit log of every tool call — **done** | 5 + |
-| 5 | Context: token accounting, output spilling, compaction, prompt caching — **done** | Log-triage task over a 2.8 MB log | 6 |
+| 5 | Context: token accounting, output spilling, compaction, prompt caching — **done, verified** | Log-triage task over a 2.8 MB log | 6 |
 | 6 | Concurrency: `asyncio.gather` tool calls, sub-agents + semaphore, 429 retries | Multi-agent pipeline (coordinator + parallel investigators) for log triage | 10 |
 | 7 | Evaluation: 15–20 auto-checked tasks; success rate, cost, time, speedup | Task suite: SQL questions on a synthetic company DB, ACL leak tests (pass = nothing unauthorized revealed), log triage | 8 + |
 | 8 | GitHub: docker compose, Actions CI running the benchmark, README, demo | — | 6 |
@@ -908,6 +955,7 @@ python3 -m harness.run tasks/008-log-triage --no-cache
 | 2026-12-08 | **Milestone 4 code:** session log + workspace snapshots, `--resume` / `--message`, company and project `AGENTS.md`, user + role per session with `--identity` override, hash-chained file-locked audit log with `verify` / `query`, task 007, self-test check 13. 81 tests. |
 | 2026-12-08 | **Milestone 4 verified** on a second host (Ubuntu, Docker Engine): self-test 13/13, task 007 passed, `006 --identity analyst` denied, two resumes across three containers, audit chain of 18 records intact. Committed `0612099`. |
 | 2026-12-08 | **Milestone 5 code:** prompt-size tracking anchored on API usage, Anthropic prompt caching, long `bash`/`read` outputs saved to `.nerv/out`, compaction (model or mechanical summary) logged in session and audit, task `setup`, task 008 log triage. 97 tests. |
+| 2026-12-08 | **Milestone 5 verified:** task 008 passed in 3 real runs; prompt caching cut input cost by 59% and 81%; two compactions (model summaries) in a run with a 4,000-token window, check still passed. Committed `133eb90`. |
 
 ---
 
