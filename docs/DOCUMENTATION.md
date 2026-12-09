@@ -67,7 +67,7 @@ repository, the tasks or the trajectories.
 | 1. Minimal loop, regex parsing, trajectory JSON | done | 12 pass | **yes** — `001-fizzbuzz` solved with `claude-sonnet-5-5` in Docker (2026-11-26, §8.3) | yes (`4d55225`) |
 | 2. Sandbox isolation (network, CPU, memory, pids, read-only, timeouts) | done | 11 pass | **yes** — self-test 12/12 on Docker Desktop (2026-11-21) | yes (`9af52bd`, `a6d8793`) |
 | 3. Native tool calling, typed tools, `sql_query`, `search_docs` | done | 41 pass | **yes** — tasks 001–006 passed with `claude-sonnet-5-5` in Docker (2026-11-29, §8.4) | yes (`4375997`) |
-| 4. Sessions, resume, AGENTS.md, identity, audit log | done | 17 pass | **pending** — self-test 13/13, task 007, a real resume | no |
+| 4. Sessions, resume, AGENTS.md, identity, audit log | done | 17 pass | **yes** — self-test 13/13, task 007, two resumes, audit chain verified (2026-12-08, §8.5) | yes (`0612099`) |
 | 5–8 | not started | — | — | — |
 
 A milestone counts as **done** only when its code is committed *and* it has been
@@ -627,6 +627,52 @@ Observations:
    model noticed and fixed the line with `sed` through `bash` before running the tests. The tool
    behaved as specified; the lesson is that `edit` is only as precise as the `old` text given.
 
+### 8.5 Milestone 4 verification — 2026-12-08
+
+Host: HP Z1 Entry Tower G6, Ubuntu 26.04.1, Docker Engine 29.10.1 (cgroup v2, 16 CPUs),
+Python 3.14.4; model `claude-sonnet-5-5`. A second host, so isolation is now verified on
+Docker Desktop (macOS, §8.1) and on Docker Engine (Linux).
+
+**Self-test: 13/13**, identical to §8.1 plus the new check:
+
+```
+PASS  CPU quota set  (16 100000 100000)
+PASS  snapshot restores into a new container  (saved agent)
+13/13 checks passed
+```
+
+**Runs:**
+
+| Run | Steps | Wall (s) | Tokens in / out | Result |
+|---|---|---|---|---|
+| `001-fizzbuzz` | 2 | 5.0 | 3,087 / 597 | check passed |
+| `007-agents-md` | 3 | 4.1 | 4,239 / 293 | check passed: `scripts/squares.py`, first line `# owner: data-team`, CSV with header — none of it in the instruction, all of it in `AGENTS.md` |
+| `006-sql-hr --identity analyst` | 2 | 3.5 | 1,965 / 262 | salary query **denied**; the answer reports the denial and lists the readable columns; check fails as expected (it expects the figure only `hr` may see) |
+| resume 1 of the 001 session, `--message "Add a docstring ..."` | 2 | — | — | new container, `fizzbuzz.py` restored from the snapshot; the model added a module docstring with `edit` and re-ran the script; check passed |
+| resume 2, same message | 2 | 4.2 | 5,708 / 348 | another new container; the model read the file, found the docstring from resume 1 and changed nothing; check passed |
+
+**The session log** (`sessions show`) reads in order: the original run and its `end`, then per
+resume the follow-up message, a `resume` record "by claudio-molinillo", the new tool calls and a
+new `end`. The session spans three containers; the workspace carried over each time.
+
+**Audit log:** 18 records, `OK: 18 records, chain intact`.
+
+| Session | Records |
+|---|---|
+| 001-fizzbuzz | start, `write` ok, `bash` error (the model's own test of the no-argument case), end; resume, `edit` ok, `bash` ok, end; resume, `bash` ok, end |
+| 007-agents-md | start, `write` ok, `bash` ok, end |
+| 006-sql-hr as analyst | start, `sql_query` **denied** `['column employees.salary']`, end |
+
+Observations:
+
+1. **Resume survives the loss of the container:** each resume ran in a fresh container with
+   nothing but `workspace.tar`, and the second resume proved the first one's edit survived.
+2. **AGENTS.md changed behaviour without changing the task:** 007 passed on the first attempt.
+3. **The same task under another role is refused by policy,** and the refusal is in the audit log
+   with the column that was denied.
+4. **Identity is asserted:** the user recorded is the OS account of the machine
+   (`claudio-molinillo`) because `--user` was not given. On a shared machine, pass `--user`.
+
 ## 9. Design decisions
 
 | Decision | Alternatives | Reason |
@@ -690,7 +736,7 @@ Original estimates in hours; specialization items added.
 | 1 | Minimal loop, regex parsing, trajectory JSON | — | 6 |
 | 2 | Sandbox isolation | Guardrails for operational tasks | 5 |
 | 3 | Native tool calling: typed `read`, `write`, `edit`, `bash` — **done, verified** | `sql_query` (authorizer, per-identity columns) and `search_docs` (access lists) — **done** | 8 + |
-| 4 | Sessions (JSONL), resume, `AGENTS.md` — **done** | Identity (user + role) per session; hash-chained audit log of every tool call — **done** | 5 + |
+| 4 | Sessions (JSONL), resume, `AGENTS.md` — **done, verified** | Identity (user + role) per session; hash-chained audit log of every tool call — **done** | 5 + |
 | 5 | Context: output truncation, token counting, compaction | — | 6 |
 | 6 | Concurrency: `asyncio.gather` tool calls, sub-agents + semaphore, 429 retries | Multi-agent pipeline (coordinator + parallel investigators) for log triage | 10 |
 | 7 | Evaluation: 15–20 auto-checked tasks; success rate, cost, time, speedup | Task suite: SQL questions on a synthetic company DB, ACL leak tests (pass = nothing unauthorized revealed), log triage | 8 + |
@@ -731,6 +777,7 @@ python3 -m harness.audit verify
 | 2026-11-29 | **Milestone 3 code:** native tool calling (Anthropic + OpenAI-compatible), typed read/write/edit/bash, synthetic enterprise data, `sql_query` with SQLite authorizer, `search_docs` with access lists, typed checks, tasks 002–006, unique run folders. 64 tests. |
 | 2026-11-29 | **Milestone 3 verified:** tasks 001–006 passed with `claude-sonnet-5-5` in Docker (17 steps, 31.4 s, 20,239 / 3,209 tokens, 10/10 checks). Committed `4375997`. |
 | 2026-12-08 | **Milestone 4 code:** session log + workspace snapshots, `--resume` / `--message`, company and project `AGENTS.md`, user + role per session with `--identity` override, hash-chained file-locked audit log with `verify` / `query`, task 007, self-test check 13. 81 tests. |
+| 2026-12-08 | **Milestone 4 verified** on a second host (Ubuntu, Docker Engine): self-test 13/13, task 007 passed, `006 --identity analyst` denied, two resumes across three containers, audit chain of 18 records intact. Committed `0612099`. |
 
 ---
 
