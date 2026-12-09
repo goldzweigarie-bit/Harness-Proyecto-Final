@@ -22,22 +22,26 @@ from pathlib import Path
 from .agent import run_agent, run_agent_tools, tools_system_prompt
 from .audit import AuditLog
 from .checks import evaluate
+from .concurrency import MODES, ConcurrencyConfig
 from .context import ContextConfig
 from .instructions import COMPANY_FILE, load_instructions, with_instructions
-from .models import get_model
+from .models import RETRY_STATS, get_model
 from .sandbox import DockerSandbox, LocalSandbox, SandboxLimits
 from .sessions import Session
 from .tasks import load_task
 from .tools import GENERAL_TOOLS, ToolContext
 
 ENTERPRISE = {"sql_query", "search_docs"}
+COORDINATION = {"delegate"}   # Milestone 6
 
 
-def build_tools(task, enterprise_data=None, identity: str | None = None) -> dict:
-    """The tool set a task asks for. Enterprise tools need an identity and the enterprise data."""
+def build_tools(task, enterprise_data=None, identity: str | None = None, *, model=None,
+                instructions: list | None = None, concurrency: ConcurrencyConfig | None = None) -> dict:
+    """The tool set a task asks for. Enterprise tools need an identity and the enterprise data;
+    `delegate` needs the model the sub-agents will use."""
     identity = identity or task.identity
     tools = {}
-    unknown = set(task.tools) - set(GENERAL_TOOLS) - ENTERPRISE
+    unknown = set(task.tools) - set(GENERAL_TOOLS) - ENTERPRISE - COORDINATION
     if unknown:
         raise ValueError(f"task {task.id}: unknown tools {sorted(unknown)}")
     for name in task.tools:
@@ -49,6 +53,15 @@ def build_tools(task, enterprise_data=None, identity: str | None = None) -> dict
         from .enterprise import EnterpriseData, enterprise_tools
         data = enterprise_data or EnterpriseData()
         tools.update({k: v for k, v in enterprise_tools(data, identity).items() if k in task.tools})
+    if "delegate" in task.tools:
+        if model is None:
+            raise ValueError(f"task {task.id}: the delegate tool needs a model for its sub-agents")
+        from .subagents import SUBAGENT_NOTE, make_delegate_tool
+        cc = concurrency or ConcurrencyConfig()
+        sub_system = with_instructions(tools_system_prompt(identity) + SUBAGENT_NOTE, instructions or [])
+        tools["delegate"] = make_delegate_tool(model, tools, system=sub_system, max_subagents=cc.max_subagents,
+                                               max_steps=cc.subagent_steps, parallel=cc.parallel,
+                                               max_parallel=cc.max_parallel)
     return tools
 
 
@@ -100,7 +113,7 @@ def run_task(task, model, sandbox, runs_dir: Path = Path("runs"), cmd_timeout: i
              protocol: str = "tools", enterprise_data=None, *, identity: str | None = None,
              user: str | None = None, audit: AuditLog | None = None,
              company_instructions: Path | None = COMPANY_FILE, announce=None,
-             context: ContextConfig | None = None) -> dict:
+             context: ContextConfig | None = None, concurrency: ConcurrencyConfig | None = None) -> dict:
     """Run a task from the start. With the tools protocol this opens a session (Milestone 4):
     every message goes to runs/<session>/session.jsonl as it happens, the workspace is saved
     after each step, and every tool call goes to the audit log."""
@@ -109,6 +122,7 @@ def run_task(task, model, sandbox, runs_dir: Path = Path("runs"), cmd_timeout: i
     runs_dir = Path(runs_dir)
     identity = identity or task.identity
     context = context or ContextConfig()
+    concurrency = concurrency or ConcurrencyConfig()
     prepare_workspace(task, sandbox, cmd_timeout)
 
     if protocol == "text":   # Milestone 1 protocol: no sessions, kept for comparison
@@ -123,15 +137,16 @@ def run_task(task, model, sandbox, runs_dir: Path = Path("runs"), cmd_timeout: i
     if protocol != "tools":
         raise ValueError(f"unknown protocol {protocol!r}")
 
-    tools = build_tools(task, enterprise_data, identity)
     instructions = load_instructions(sandbox, company_instructions)
+    tools = build_tools(task, enterprise_data, identity, model=model, instructions=instructions,
+                        concurrency=concurrency)
     system = with_instructions(tools_system_prompt(identity), instructions)
     session = Session.create(runs_dir, task.id, {
         "task_id": task.id, "task_path": str(task.path) if task.path else None, "model": getattr(model, "name", "?"),
         "protocol": protocol, "user": user, "role": identity, "tools": list(tools), "max_steps": task.max_steps,
         "sandbox": type(sandbox).__name__, "limits": asdict(sandbox.limits) if hasattr(sandbox, "limits") else None,
         "instructions": [{k: i[k] for k in ("source", "sha256")} for i in instructions], "system": system,
-        "context": asdict(context),
+        "context": asdict(context), "concurrency": asdict(concurrency),
     })
     if announce:
         announce(session)
@@ -141,11 +156,13 @@ def run_task(task, model, sandbox, runs_dir: Path = Path("runs"), cmd_timeout: i
                       "instructions": [{k: i[k] for k in ("source", "sha256")} for i in instructions]})
     ctx = ToolContext(sandbox=sandbox, identity=identity, cmd_timeout=cmd_timeout, user=user,
                       session_id=session.id, audit=audit, max_result_chars=context.max_result_chars)
+    retries_before = RETRY_STATS.snapshot()
     res = run_agent_tools(model, tools, ctx, task.instruction, max_steps=task.max_steps, system=system,
                           on_message=session.message, on_step=lambda step: session.save_workspace(sandbox, step),
-                          context=context, on_compact=_compaction_logger(session, audit, ctx))
+                          context=context, on_compact=_compaction_logger(session, audit, ctx),
+                          parallel=concurrency.parallel, max_parallel=concurrency.max_parallel)
     return _finish(session, task, model, sandbox, protocol, identity, user, tools, started, t0, res, ctx,
-                   audit, ctx.denials, cmd_timeout)
+                   audit, ctx.denials, cmd_timeout, concurrency, retries_before)
 
 
 def _compaction_logger(session, audit, ctx):
@@ -158,9 +175,18 @@ def _compaction_logger(session, audit, ctx):
     return log
 
 
+def _retries_since(before: dict) -> dict:
+    now = RETRY_STATS.snapshot()
+    return {"retries": now["retries"] - before["retries"], "waited_s": round(now["waited_s"] - before["waited_s"], 3),
+            "by_status": {k: v - before["by_status"].get(k, 0) for k, v in now["by_status"].items()
+                          if v - before["by_status"].get(k, 0)}}
+
+
 def _finish(session, task, model, sandbox, protocol, identity, user, tools, started, t0, res, ctx, audit,
-            all_denials, cmd_timeout) -> dict:
+            all_denials, cmd_timeout, concurrency, retries_before) -> dict:
     passed, results = evaluate(task.checks, sandbox, res.final_answer, res.messages, all_denials, timeout=cmd_timeout)
+    for batch in ctx.subagents:   # Milestone 6: one session record per delegate call, conversations included
+        session.append({"type": "subagents", **batch})
     session.append({"type": "end", "exit_status": res.exit_status, "error": res.error, "steps": res.steps,
                     "usage": res.usage, "passed": passed, "final_answer": res.final_answer, "denials": ctx.denials})
     if audit:
@@ -172,14 +198,17 @@ def _finish(session, task, model, sandbox, protocol, identity, user, tools, star
                           "instructions": session.start_record().get("instructions", []),
                           "prompt_tokens": res.prompt_tokens,
                           "max_prompt_tokens": max(res.prompt_tokens, default=0),
-                          "compactions": res.compactions, "spilled_outputs": ctx.spills})
+                          "compactions": res.compactions, "spilled_outputs": ctx.spills,
+                          "concurrency": asdict(concurrency), "subagents": ctx.subagents,
+                          "api_retries": _retries_since(retries_before)})
     return _write(traj, session.dir)
 
 
 def resume_session(session_id: str, model, sandbox, runs_dir: Path = Path("runs"), *, message: str | None = None,
                    max_steps: int | None = None, cmd_timeout: int = 60, enterprise_data=None,
                    user: str | None = None, audit: AuditLog | None = None,
-                   context: ContextConfig | None = None, context_overrides: dict | None = None) -> dict:
+                   context: ContextConfig | None = None, context_overrides: dict | None = None,
+                   concurrency_overrides: dict | None = None) -> dict:
     """Continue a session in a fresh container: restore its workspace, rebuild the conversation
     from the log, and keep going. `message` adds a follow-up instruction from the user.
 
@@ -220,7 +249,9 @@ def resume_session(session_id: str, model, sandbox, runs_dir: Path = Path("runs"
         sandbox.restore(session.workspace.read_bytes())
     else:
         prepare_workspace(task, sandbox, cmd_timeout)
-    tools = build_tools(task, enterprise_data, identity)
+    concurrency = ConcurrencyConfig(**{**start.get("concurrency", {}), **(concurrency_overrides or {})})
+    tools = build_tools(task, enterprise_data, identity, model=model, concurrency=concurrency,
+                        instructions=load_instructions(sandbox))
     if context is None:   # the session's settings, with any explicit command-line overrides on top
         context = ContextConfig(**{**start.get("context", {}), **(context_overrides or {})})
     session.append({"type": "resume", "by": user, "model": getattr(model, "name", "?"), "message": message})
@@ -229,12 +260,14 @@ def resume_session(session_id: str, model, sandbox, runs_dir: Path = Path("runs"
                       "model": getattr(model, "name", "?"), "message": message})
     ctx = ToolContext(sandbox=sandbox, identity=identity, cmd_timeout=cmd_timeout, user=user,
                       session_id=session.id, audit=audit, max_result_chars=context.max_result_chars)
+    retries_before = RETRY_STATS.snapshot()
     res = run_agent_tools(model, tools, ctx, max_steps=max_steps or task.max_steps, system=system, messages=msgs,
                           on_message=session.message, on_step=lambda step: session.save_workspace(sandbox, step),
-                          context=context, on_compact=_compaction_logger(session, audit, ctx))
+                          context=context, on_compact=_compaction_logger(session, audit, ctx),
+                          parallel=concurrency.parallel, max_parallel=concurrency.max_parallel)
     previous = session.denials()
     return _finish(session, task, model, sandbox, "tools", identity, user, tools, started, t0, res, ctx, audit,
-                   previous + ctx.denials, cmd_timeout)
+                   previous + ctx.denials, cmd_timeout, concurrency, retries_before)
 
 
 def main(argv=None):
@@ -264,6 +297,12 @@ def main(argv=None):
     ap.add_argument("--keep-turns", type=int, help="assistant turns kept verbatim when compacting (default 4)")
     ap.add_argument("--max-result-chars", type=int, help="longer tool results are cut; bash/read are saved (default 10000)")
     ap.add_argument("--no-cache", action="store_true", help="disable Anthropic prompt caching")
+    # Milestone 6: None = default for a new run, or the session's own value on --resume
+    ap.add_argument("--parallel", choices=MODES, help="tool calls of one turn: safe = reading tools at once, "
+                    "writing tools alone (default); all = every call at once; off = one after another")
+    ap.add_argument("--max-parallel", type=int, help="tool calls running at the same time (default 8)")
+    ap.add_argument("--max-subagents", type=int, help="sub-agents running at the same time (default 3)")
+    ap.add_argument("--subagent-steps", type=int, help="step budget of each sub-agent (default 15)")
     args = ap.parse_args(argv)
     if bool(args.task) == bool(args.resume):
         ap.error("give either a task directory or --resume SESSION")
@@ -276,6 +315,9 @@ def main(argv=None):
     overrides = {k: v for k, v in {"window": args.context_window, "compact_at": args.compact_at,
                                    "keep_turns": args.keep_turns, "mode": args.compaction,
                                    "max_result_chars": args.max_result_chars}.items() if v is not None}
+    conc = {k: v for k, v in {"parallel": args.parallel, "max_parallel": args.max_parallel,
+                              "max_subagents": args.max_subagents,
+                              "subagent_steps": args.subagent_steps}.items() if v is not None}
     limits = SandboxLimits(network=args.network, cpus=args.cpus, memory=args.memory, pids=args.pids)
     runs = Path(args.runs)
     audit = AuditLog(runs / "audit.jsonl")
@@ -292,11 +334,12 @@ def main(argv=None):
                 current["id"] = args.resume
                 traj = resume_session(args.resume, model, sandbox, runs, message=args.message, max_steps=args.steps,
                                       cmd_timeout=args.timeout, user=args.user, audit=audit,
-                                      context_overrides=overrides)
+                                      context_overrides=overrides, concurrency_overrides=conc)
             else:
                 traj = run_task(load_task(args.task), model, sandbox, runs, cmd_timeout=args.timeout,
                                 protocol=args.protocol, identity=args.identity, user=args.user, audit=audit,
-                                announce=announce, context=ContextConfig(**overrides))
+                                announce=announce, context=ContextConfig(**overrides),
+                                concurrency=ConcurrencyConfig(**conc))
     except KeyboardInterrupt:
         if current.get("id"):
             print(f"\ninterrupted; session saved. Continue with: python3 -m harness.run --resume {current['id']}",
@@ -319,6 +362,13 @@ def main(argv=None):
         print(f"  context: largest prompt {traj['max_prompt_tokens']} tokens; cache read {cached}, "
               f"cache written {u.get('cache_creation_input_tokens', 0)}; compactions {len(traj['compactions'])}; "
               f"outputs saved to .nerv/out: {traj['spilled_outputs']}")
+    for batch in traj.get("subagents") or []:
+        names = ", ".join(f"{a['name']} ({a['exit_status']})" for a in batch["agents"])
+        print(f"  sub-agents: {len(batch['agents'])} in {batch['batch_wall_s']}s, at most {batch['max_concurrent']} "
+              f"at once (limit {batch['limit']}), sequential ~{batch['sum_run_s']}s: {names}")
+    if (traj.get("api_retries") or {}).get("retries"):
+        r = traj["api_retries"]
+        print(f"  API retries: {r['retries']} {r['by_status']}, waited {r['waited_s']}s")
     if traj.get("session"):
         print(f"session: {traj['session']}  (python3 -m harness.sessions show {traj['session']})")
     print(f"trajectory: {traj['path']}")
