@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 import os
+import random
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -21,6 +23,45 @@ import urllib.error
 import urllib.request
 
 RETRY_STATUS = {429, 500, 502, 503, 529}
+MAX_BACKOFF_S = 30.0
+_sleep = time.sleep          # replaced in tests
+
+
+class RetryStats:
+    """Counts retries across threads (Milestone 6: parallel sub-agents share one rate limit)."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.retries = 0
+        self.by_status: dict[int, int] = {}
+        self.waited_s = 0.0
+
+    def record(self, status: int, wait: float) -> None:
+        with self._lock:                     # += on shared counters is not atomic across threads
+            self.retries += 1
+            self.by_status[status] = self.by_status.get(status, 0) + 1
+            self.waited_s += wait
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {"retries": self.retries, "by_status": dict(self.by_status), "waited_s": round(self.waited_s, 3)}
+
+
+RETRY_STATS = RetryStats()
+
+
+def backoff(attempt: int, retry_after: str | None = None) -> float:
+    """Seconds to wait before retry number `attempt` (0-based).
+
+    The server's retry-after header wins when present. Otherwise exponential backoff with
+    "full jitter": a random wait between 0 and 2**attempt seconds. Without the randomness, several
+    sub-agents that hit the rate limit together would all retry together and collide again."""
+    if retry_after:
+        try:
+            return min(float(retry_after), MAX_BACKOFF_S)
+        except ValueError:
+            pass
+    return random.uniform(0, min(2 ** attempt, MAX_BACKOFF_S))
 
 
 @dataclass
@@ -128,8 +169,9 @@ def _post_json(url: str, headers: dict, body: dict, retries: int = 4, timeout: i
                 return json.loads(r.read())
         except urllib.error.HTTPError as e:
             if e.code in RETRY_STATUS and attempt < retries:
-                wait = float(e.headers.get("retry-after") or 2 ** attempt)
-                time.sleep(min(wait, 30))
+                wait = backoff(attempt, e.headers.get("retry-after") if e.headers else None)
+                RETRY_STATS.record(e.code, wait)
+                _sleep(wait)
                 continue
             raise RuntimeError(f"HTTP {e.code} from {url}: {e.read().decode(errors='replace')[:500]}") from None
 
