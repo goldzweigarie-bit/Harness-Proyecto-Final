@@ -132,11 +132,18 @@ def _short(value, limit: int = 300) -> str:
 
 def run_agent_tools(model, tools: dict, ctx, task: str | None = None, max_steps: int = 30, *,
                     system: str | None = None, messages: list | None = None,
-                    on_message=None, on_step=None, context=None, on_compact=None) -> Result:
+                    on_message=None, on_step=None, context=None, on_compact=None,
+                    parallel: str = "safe", max_parallel: int = 8) -> Result:
     """The loop with typed tools. One step = one model call plus the tool calls it requested.
 
     The model ends the run by answering without a tool call; that text is the final answer.
-    Several calls in one turn run one after another here (Milestone 6 runs them concurrently).
+
+    Milestone 6:
+      parallel      how the calls of one turn run: "safe" (default) runs reading tools at the same
+                    time and writing tools alone; "all" runs every call at once; "off" runs them
+                    one after another. See concurrency.py.
+      max_parallel  at most this many tool calls run at the same time
+      Sub-agents started by the `delegate` tool add their token usage to this run's usage.
 
     Milestone 4 hooks:
       messages    continue an existing conversation (resume) instead of starting from `task`
@@ -149,7 +156,7 @@ def run_agent_tools(model, tools: dict, ctx, task: str | None = None, max_steps:
                   checked and, above the limit, older turns are compacted into a summary
       on_compact  called with the compaction record (session log, audit log)
     """
-    from .tools import ToolResult, run_tool  # local import keeps the text protocol free of tool code
+    from .concurrency import run_calls  # local import keeps the text protocol free of tool code
 
     system = system or tools_system_prompt(ctx.identity)
     tool_list = list(tools.values())
@@ -210,17 +217,22 @@ def run_agent_tools(model, tools: dict, ctx, task: str | None = None, max_steps:
             break
 
         add({"role": "assistant", "content": turn.content})
+        t1 = time.monotonic()
+        records = run_calls(turn.calls, tools, ctx, mode=parallel, max_parallel=max_parallel)
+        event["tools_s"] = round(time.monotonic() - t1, 3)              # wall time of all the calls
+        event["tools_sum_s"] = round(sum(r["exec_s"] for r in records), 3)  # what sequential would take
         results = []
-        for call in turn.calls:
-            t1 = time.monotonic()
-            before = len(ctx.denials)
-            out = ToolResult(call.error, True) if call.error else run_tool(tools, ctx, call.name, call.input)
-            exec_s = round(time.monotonic() - t1, 3)
+        for rec in records:                     # call order, whatever order they finished in
+            call, out = rec["call"], rec["result"]
             if getattr(ctx, "audit", None) is not None:
                 from .audit import log_tool_call
-                log_tool_call(ctx, step, call, out, ctx.denials[before:], exec_s)
+                log_tool_call(ctx, step, call, out, rec["denials"], rec["exec_s"])
+            for sub in rec["subagents"]:
+                for k in res.usage:
+                    res.usage[k] += sub.get("usage", {}).get(k, 0)
             event["calls"].append({"name": call.name, "input": _short(call.input), "is_error": out.is_error,
-                                   "exec_s": exec_s, "result": _short(out.content, 200)})
+                                   "exec_s": rec["exec_s"], "started": rec["started"], "ended": rec["ended"],
+                                   "result": _short(out.content, 200)})
             results.append({"type": "tool_result", "tool_use_id": call.id, "content": out.content,
                             "is_error": out.is_error})
         add({"role": "user", "content": results})
