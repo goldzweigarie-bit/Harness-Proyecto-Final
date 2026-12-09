@@ -47,6 +47,9 @@ class ToolContext:
     user: str | None = None
     session_id: str | None = None
     audit: Any = None               # audit.AuditLog, or None
+    # Milestone 5: results longer than this are cut; bash/read results are saved in full first
+    max_result_chars: int = MAX_RESULT_CHARS
+    spills: int = 0
 
 
 # ---------------------------------------------------------------- validation
@@ -191,6 +194,32 @@ GENERAL_TOOLS = {
 }
 
 
+SPILL_TOOLS = {"bash", "read"}
+SPILL_DIR = ".nerv/out"
+
+
+def fit(ctx: ToolContext, name: str, text: str) -> str:
+    """Keep a result within ctx.max_result_chars. For sandbox tools the full text is first saved
+    to /workspace/.nerv/out/ so nothing is lost: the model sees the head, the tail and the path,
+    and can page through the rest with `read` (offset/limit)."""
+    limit = ctx.max_result_chars
+    if len(text) <= limit:
+        return text
+    if name in SPILL_TOOLS and ctx.sandbox is not None and not text.startswith(f"[{SPILL_DIR}"):
+        ctx.spills += 1
+        rel = f"{SPILL_DIR}/{ctx.spills:03d}-{name}.txt"
+        try:
+            _write_bytes(ctx, rel, text.encode())
+            half = max(limit // 2 - 200, 200)
+            lines = text.count("\n") + 1
+            return (f"{text[:half]}\n\n[... output too long: {len(text)} chars, {lines} lines. The full output is "
+                    f"saved in /workspace/{rel}; page through it with read(path, offset, limit) or grep it ...]\n\n"
+                    f"{text[-half:]}")
+        except ToolError:
+            pass   # could not save it: fall back to a plain cut
+    return truncate(text, limit)
+
+
 def run_tool(tools: dict[str, Tool], ctx: ToolContext, name: str, inp: Any) -> ToolResult:
     """Validate and execute one call. Never raises: every failure is a ToolResult(is_error=True)."""
     tool = tools.get(name)
@@ -198,8 +227,8 @@ def run_tool(tools: dict[str, Tool], ctx: ToolContext, name: str, inp: Any) -> T
         return ToolResult(f"unknown tool {name!r}; available: {', '.join(tools)}", True)
     try:
         validate(tool.input_schema, inp)
-        return ToolResult(truncate(tool.fn(ctx, **inp)))
+        return ToolResult(fit(ctx, name, tool.fn(ctx, **inp)))
     except ToolError as e:
-        return ToolResult(truncate(str(e)), True)
+        return ToolResult(fit(ctx, name, str(e)), True)
     except Exception as e:  # a bug or infrastructure failure inside a tool: report, keep the loop alive
         return ToolResult(f"internal error in {name}: {type(e).__name__}: {e}", True)

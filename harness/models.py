@@ -40,8 +40,26 @@ class Turn:
     content: list[dict] = field(default_factory=list)   # the assistant turn, internal format
 
 
-def _usage(inp: int = 0, out: int = 0) -> dict:
-    return {"input_tokens": inp or 0, "output_tokens": out or 0}
+USAGE_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+
+
+def _usage(inp: int = 0, out: int = 0, cache_write: int = 0, cache_read: int = 0) -> dict:
+    """Token usage of one request. With prompt caching, `input_tokens` counts only the uncached
+    part; the whole prompt is input + cache writes + cache reads (see prompt_tokens)."""
+    return {"input_tokens": inp or 0, "output_tokens": out or 0,
+            "cache_creation_input_tokens": cache_write or 0, "cache_read_input_tokens": cache_read or 0}
+
+
+def prompt_tokens(usage: dict) -> int:
+    """Size of the prompt the model actually read, cached or not."""
+    return (usage.get("input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
+            + usage.get("cache_read_input_tokens", 0))
+
+
+def _anthropic_usage(resp: dict) -> dict:
+    u = resp.get("usage", {})
+    return _usage(u.get("input_tokens"), u.get("output_tokens"),
+                  u.get("cache_creation_input_tokens"), u.get("cache_read_input_tokens"))
 
 
 def assistant_content(text: str, calls: list[ToolCall]) -> list[dict]:
@@ -117,33 +135,37 @@ def _post_json(url: str, headers: dict, body: dict, retries: int = 4, timeout: i
 
 
 class AnthropicModel:
-    def __init__(self, model: str = "claude-sonnet-5-5", max_tokens: int = 4096, api_key: str | None = None):
+    def __init__(self, model: str = "claude-sonnet-5-5", max_tokens: int = 4096, api_key: str | None = None,
+                 cache: bool = True):
         self.name = model
         self.max_tokens = max_tokens
+        self.cache = cache   # automatic prompt caching: one top-level cache_control, the API moves the breakpoint
         self.api_key = api_key or os.environ["ANTHROPIC_API_KEY"]
+
+    def _body(self, system, messages, **extra) -> dict:
+        body = {"model": self.name, "max_tokens": self.max_tokens, "system": system, "messages": messages, **extra}
+        if self.cache:
+            body["cache_control"] = {"type": "ephemeral"}
+        return body
 
     def query(self, system, messages):
         resp = _post_json(
             "https://api.anthropic.com/v1/messages",
             {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"},
-            {"model": self.name, "max_tokens": self.max_tokens, "system": system, "messages": messages},
+            self._body(system, messages),
         )
         text = "".join(b.get("text", "") for b in resp["content"] if b["type"] == "text")
-        u = resp.get("usage", {})
-        return text, {"input_tokens": u.get("input_tokens", 0), "output_tokens": u.get("output_tokens", 0)}
+        return text, _anthropic_usage(resp)
 
     def query_tools(self, system, messages, tools) -> Turn:
         resp = _post_json(
             "https://api.anthropic.com/v1/messages",
             {"x-api-key": self.api_key, "anthropic-version": "2023-06-01"},
-            {"model": self.name, "max_tokens": self.max_tokens, "system": system, "messages": messages,
-             "tools": tool_specs_anthropic(tools)},
+            self._body(system, messages, tools=tool_specs_anthropic(tools)),
         )
         text = "".join(b.get("text", "") for b in resp["content"] if b["type"] == "text")
         calls = [ToolCall(b["id"], b["name"], b.get("input") or {}) for b in resp["content"] if b["type"] == "tool_use"]
-        u = resp.get("usage", {})
-        return Turn(text, calls, resp.get("stop_reason", ""), _usage(u.get("input_tokens"), u.get("output_tokens")),
-                    assistant_content(text, calls))
+        return Turn(text, calls, resp.get("stop_reason", ""), _anthropic_usage(resp), assistant_content(text, calls))
 
 
 class OpenAICompatModel:
@@ -166,8 +188,7 @@ class OpenAICompatModel:
             timeout=self.request_timeout,
         )
         u = resp.get("usage", {})
-        return resp["choices"][0]["message"]["content"] or "", {
-            "input_tokens": u.get("prompt_tokens", 0), "output_tokens": u.get("completion_tokens", 0)}
+        return resp["choices"][0]["message"]["content"] or "", _usage(u.get("prompt_tokens"), u.get("completion_tokens"))
 
     def query_tools(self, system, messages, tools) -> Turn:
         resp = _post_json(
@@ -195,9 +216,11 @@ class ScriptedModel:
     {"text": "...", "calls": [("read", {"path": "x"}), ...]}; no calls = final answer.
     """
 
-    def __init__(self, replies: list):
+    def __init__(self, replies: list, summaries: list[str] | None = None):
         self.name = "scripted"
         self.replies = list(replies)
+        self.summaries = list(summaries or [])
+        self.summary_prompts: list[str] = []
         self.seen: list[list[dict]] = []   # the messages each query_tools call received
         self.systems: list[str] = []        # the system prompt each call received
 
@@ -206,18 +229,23 @@ class ScriptedModel:
         self.systems.append(system)
         r = self.replies.pop(0) if self.replies else {"text": "done"}
         calls = [ToolCall(f"toolu_{i}_{len(self.seen)}", n, a) for i, (n, a) in enumerate(r.get("calls", []))]
-        return Turn(r.get("text", ""), calls, "tool_use" if calls else "end_turn", _usage(),
+        return Turn(r.get("text", ""), calls, "tool_use" if calls else "end_turn", _usage(**r.get("usage", {})),
                     assistant_content(r.get("text", ""), calls))
 
     def query(self, system, messages):
         if not self.replies:
             return "```bash\nsubmit\n```", {}
-        return self.replies.pop(0), {"input_tokens": 0, "output_tokens": 0}
+        return self.replies.pop(0), _usage()
+
+    def summarize(self, prompt: str):
+        """Compaction summaries (Milestone 5): canned text, recorded for the tests."""
+        self.summary_prompts.append(prompt)
+        return (self.summaries.pop(0) if self.summaries else "Summary of earlier steps."), _usage()
 
 
-def get_model(provider: str, model: str | None):
+def get_model(provider: str, model: str | None, cache: bool = True):
     if provider == "anthropic":
-        return AnthropicModel(model or "claude-sonnet-5-5")
+        return AnthropicModel(model or "claude-sonnet-5-5", cache=cache)
     if provider == "openai":
         return OpenAICompatModel(model or "gpt-4.1-mini")
     if provider == "ollama":

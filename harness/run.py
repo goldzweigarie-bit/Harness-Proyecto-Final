@@ -22,6 +22,7 @@ from pathlib import Path
 from .agent import run_agent, run_agent_tools, tools_system_prompt
 from .audit import AuditLog
 from .checks import evaluate
+from .context import ContextConfig
 from .instructions import COMPANY_FILE, load_instructions, with_instructions
 from .models import get_model
 from .sandbox import DockerSandbox, LocalSandbox, SandboxLimits
@@ -49,6 +50,16 @@ def build_tools(task, enterprise_data=None, identity: str | None = None) -> dict
         data = enterprise_data or EnterpriseData()
         tools.update({k: v for k, v in enterprise_tools(data, identity).items() if k in task.tools})
     return tools
+
+
+def prepare_workspace(task, sandbox, cmd_timeout: int) -> None:
+    """Copy the task's files in and run its setup command (Milestone 5), before the agent starts."""
+    if task.files_dir:
+        sandbox.copy_in(str(task.files_dir))
+    if task.setup:
+        rc, out = sandbox.execute(task.setup, timeout=max(cmd_timeout, 120))
+        if rc != 0:
+            raise RuntimeError(f"task {task.id}: setup failed (exit {rc}): {out[-500:]}")
 
 
 def _summary_traj(task, model, sandbox, protocol, identity, user, tools, started, t0, res, passed, results,
@@ -88,7 +99,8 @@ def _write(traj: dict, out_dir: Path) -> dict:
 def run_task(task, model, sandbox, runs_dir: Path = Path("runs"), cmd_timeout: int = 60,
              protocol: str = "tools", enterprise_data=None, *, identity: str | None = None,
              user: str | None = None, audit: AuditLog | None = None,
-             company_instructions: Path | None = COMPANY_FILE, announce=None) -> dict:
+             company_instructions: Path | None = COMPANY_FILE, announce=None,
+             context: ContextConfig | None = None) -> dict:
     """Run a task from the start. With the tools protocol this opens a session (Milestone 4):
     every message goes to runs/<session>/session.jsonl as it happens, the workspace is saved
     after each step, and every tool call goes to the audit log."""
@@ -96,8 +108,8 @@ def run_task(task, model, sandbox, runs_dir: Path = Path("runs"), cmd_timeout: i
     t0 = time.monotonic()
     runs_dir = Path(runs_dir)
     identity = identity or task.identity
-    if task.files_dir:
-        sandbox.copy_in(str(task.files_dir))
+    context = context or ContextConfig()
+    prepare_workspace(task, sandbox, cmd_timeout)
 
     if protocol == "text":   # Milestone 1 protocol: no sessions, kept for comparison
         if ENTERPRISE & set(task.tools):
@@ -119,6 +131,7 @@ def run_task(task, model, sandbox, runs_dir: Path = Path("runs"), cmd_timeout: i
         "protocol": protocol, "user": user, "role": identity, "tools": list(tools), "max_steps": task.max_steps,
         "sandbox": type(sandbox).__name__, "limits": asdict(sandbox.limits) if hasattr(sandbox, "limits") else None,
         "instructions": [{k: i[k] for k in ("source", "sha256")} for i in instructions], "system": system,
+        "context": asdict(context),
     })
     if announce:
         announce(session)
@@ -127,11 +140,22 @@ def run_task(task, model, sandbox, runs_dir: Path = Path("runs"), cmd_timeout: i
                       "task": task.id, "model": getattr(model, "name", "?"), "tools": list(tools),
                       "instructions": [{k: i[k] for k in ("source", "sha256")} for i in instructions]})
     ctx = ToolContext(sandbox=sandbox, identity=identity, cmd_timeout=cmd_timeout, user=user,
-                      session_id=session.id, audit=audit)
+                      session_id=session.id, audit=audit, max_result_chars=context.max_result_chars)
     res = run_agent_tools(model, tools, ctx, task.instruction, max_steps=task.max_steps, system=system,
-                          on_message=session.message, on_step=lambda step: session.save_workspace(sandbox, step))
+                          on_message=session.message, on_step=lambda step: session.save_workspace(sandbox, step),
+                          context=context, on_compact=_compaction_logger(session, audit, ctx))
     return _finish(session, task, model, sandbox, protocol, identity, user, tools, started, t0, res, ctx,
                    audit, ctx.denials, cmd_timeout)
+
+
+def _compaction_logger(session, audit, ctx):
+    def log(rec: dict) -> None:
+        session.append({"type": "compact", **{k: v for k, v in rec.items() if k != "summary_usage"}})
+        if audit:
+            audit.append({"event": "compaction", "session": session.id, "user": ctx.user, "role": ctx.identity,
+                          "step": rec["step"], "removed_messages": rec["removed_messages"], "method": rec["method"],
+                          "projected_before": rec["projected_before"], "limit": rec["limit"]})
+    return log
 
 
 def _finish(session, task, model, sandbox, protocol, identity, user, tools, started, t0, res, ctx, audit,
@@ -145,13 +169,17 @@ def _finish(session, task, model, sandbox, protocol, identity, user, tools, star
     traj = _summary_traj(task, model, sandbox, protocol, identity, user, tools, started, t0, res, passed, results,
                          all_denials, res.messages,
                          {"session": session.id, "session_steps": session.steps_used(),
-                          "instructions": session.start_record().get("instructions", [])})
+                          "instructions": session.start_record().get("instructions", []),
+                          "prompt_tokens": res.prompt_tokens,
+                          "max_prompt_tokens": max(res.prompt_tokens, default=0),
+                          "compactions": res.compactions, "spilled_outputs": ctx.spills})
     return _write(traj, session.dir)
 
 
 def resume_session(session_id: str, model, sandbox, runs_dir: Path = Path("runs"), *, message: str | None = None,
                    max_steps: int | None = None, cmd_timeout: int = 60, enterprise_data=None,
-                   user: str | None = None, audit: AuditLog | None = None) -> dict:
+                   user: str | None = None, audit: AuditLog | None = None,
+                   context: ContextConfig | None = None, context_overrides: dict | None = None) -> dict:
     """Continue a session in a fresh container: restore its workspace, rebuild the conversation
     from the log, and keep going. `message` adds a follow-up instruction from the user.
 
@@ -190,17 +218,20 @@ def resume_session(session_id: str, model, sandbox, runs_dir: Path = Path("runs"
 
     if session.workspace.exists():
         sandbox.restore(session.workspace.read_bytes())
-    elif task.files_dir:
-        sandbox.copy_in(str(task.files_dir))
+    else:
+        prepare_workspace(task, sandbox, cmd_timeout)
     tools = build_tools(task, enterprise_data, identity)
+    if context is None:   # the session's settings, with any explicit command-line overrides on top
+        context = ContextConfig(**{**start.get("context", {}), **(context_overrides or {})})
     session.append({"type": "resume", "by": user, "model": getattr(model, "name", "?"), "message": message})
     if audit:
         audit.append({"event": "session_resume", "session": session.id, "user": user, "role": identity,
                       "model": getattr(model, "name", "?"), "message": message})
     ctx = ToolContext(sandbox=sandbox, identity=identity, cmd_timeout=cmd_timeout, user=user,
-                      session_id=session.id, audit=audit)
+                      session_id=session.id, audit=audit, max_result_chars=context.max_result_chars)
     res = run_agent_tools(model, tools, ctx, max_steps=max_steps or task.max_steps, system=system, messages=msgs,
-                          on_message=session.message, on_step=lambda step: session.save_workspace(sandbox, step))
+                          on_message=session.message, on_step=lambda step: session.save_workspace(sandbox, step),
+                          context=context, on_compact=_compaction_logger(session, audit, ctx))
     previous = session.denials()
     return _finish(session, task, model, sandbox, "tools", identity, user, tools, started, t0, res, ctx, audit,
                    previous + ctx.denials, cmd_timeout)
@@ -226,6 +257,13 @@ def main(argv=None):
     ap.add_argument("--memory", default="512m")
     ap.add_argument("--pids", type=int, default=256)
     ap.add_argument("--network", default="none", help='"none" (default) or "bridge" to allow network')
+    # context settings: None = default for a new run, or the session's own value on --resume
+    ap.add_argument("--context-window", type=int, help="tokens the model accepts (default 200000)")
+    ap.add_argument("--compact-at", type=float, help="compact above this share of the window (default 0.75)")
+    ap.add_argument("--compaction", choices=["model", "mechanical", "off"], help="summary method (default model)")
+    ap.add_argument("--keep-turns", type=int, help="assistant turns kept verbatim when compacting (default 4)")
+    ap.add_argument("--max-result-chars", type=int, help="longer tool results are cut; bash/read are saved (default 10000)")
+    ap.add_argument("--no-cache", action="store_true", help="disable Anthropic prompt caching")
     args = ap.parse_args(argv)
     if bool(args.task) == bool(args.resume):
         ap.error("give either a task directory or --resume SESSION")
@@ -234,7 +272,10 @@ def main(argv=None):
     if not args.resume and (args.message or args.steps):
         ap.error("--message and --steps only apply with --resume")
 
-    model = get_model(args.provider, args.model)
+    model = get_model(args.provider, args.model, cache=not args.no_cache)
+    overrides = {k: v for k, v in {"window": args.context_window, "compact_at": args.compact_at,
+                                   "keep_turns": args.keep_turns, "mode": args.compaction,
+                                   "max_result_chars": args.max_result_chars}.items() if v is not None}
     limits = SandboxLimits(network=args.network, cpus=args.cpus, memory=args.memory, pids=args.pids)
     runs = Path(args.runs)
     audit = AuditLog(runs / "audit.jsonl")
@@ -250,11 +291,12 @@ def main(argv=None):
             if args.resume:
                 current["id"] = args.resume
                 traj = resume_session(args.resume, model, sandbox, runs, message=args.message, max_steps=args.steps,
-                                      cmd_timeout=args.timeout, user=args.user, audit=audit)
+                                      cmd_timeout=args.timeout, user=args.user, audit=audit,
+                                      context_overrides=overrides)
             else:
                 traj = run_task(load_task(args.task), model, sandbox, runs, cmd_timeout=args.timeout,
                                 protocol=args.protocol, identity=args.identity, user=args.user, audit=audit,
-                                announce=announce)
+                                announce=announce, context=ContextConfig(**overrides))
     except KeyboardInterrupt:
         if current.get("id"):
             print(f"\ninterrupted; session saved. Continue with: python3 -m harness.run --resume {current['id']}",
@@ -272,6 +314,11 @@ def main(argv=None):
         print(f"  permission refusals: {len(traj['denials'])}")
     if traj["final_answer"]:
         print(f"answer: {traj['final_answer'][:500]}")
+    if traj.get("max_prompt_tokens"):
+        cached = u.get("cache_read_input_tokens", 0)
+        print(f"  context: largest prompt {traj['max_prompt_tokens']} tokens; cache read {cached}, "
+              f"cache written {u.get('cache_creation_input_tokens', 0)}; compactions {len(traj['compactions'])}; "
+              f"outputs saved to .nerv/out: {traj['spilled_outputs']}")
     if traj.get("session"):
         print(f"session: {traj['session']}  (python3 -m harness.sessions show {traj['session']})")
     print(f"trajectory: {traj['path']}")

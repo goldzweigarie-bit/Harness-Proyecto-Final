@@ -19,13 +19,14 @@ verified, and what is still open. It is updated at the end of every milestone.
 5. [Milestone 2 — Sandbox isolation](#5-milestone-2--sandbox-isolation)
 6. [Milestone 3 — Native tool calling and enterprise tools](#6-milestone-3--native-tool-calling-and-enterprise-tools)
 7. [Milestone 4 — Sessions, AGENTS.md, identity and audit](#7-milestone-4--sessions-agentsmd-identity-and-audit)
-8. [Verification](#8-verification)
-9. [Design decisions](#9-design-decisions)
-10. [Known limitations](#10-known-limitations)
-11. [Roadmap](#11-roadmap)
-12. [How to run](#12-how-to-run)
-13. [Changelog](#13-changelog)
-14. [References](#14-references)
+8. [Milestone 5 — Context management](#8-milestone-5--context-management)
+9. [Verification](#9-verification)
+10. [Design decisions](#10-design-decisions)
+11. [Known limitations](#11-known-limitations)
+12. [Roadmap](#12-roadmap)
+13. [How to run](#13-how-to-run)
+14. [Changelog](#14-changelog)
+15. [References](#15-references)
 
 ---
 
@@ -56,7 +57,7 @@ repository, the tasks or the trajectories.
 > SQL validation and access-controlled retrieval are implemented in Milestone 3 (Section 6),
 > with permissions enforced by a SQLite authorizer rather than `EXPLAIN`. Identity (user + role)
 > and the tamper-evident audit log are implemented in Milestone 4 (Section 7); log triage and
-> multi-agent pipelines are planned (Section 11).
+> multi-agent pipelines are planned (Section 12).
 
 ---
 
@@ -64,14 +65,15 @@ repository, the tasks or the trajectories.
 
 | Milestone | Code | Tests (no Docker) | Verified on real Docker | Committed |
 |---|---|---|---|---|
-| 1. Minimal loop, regex parsing, trajectory JSON | done | 12 pass | **yes** — `001-fizzbuzz` solved with `claude-sonnet-5-5` in Docker (2026-11-26, §8.3) | yes (`4d55225`) |
+| 1. Minimal loop, regex parsing, trajectory JSON | done | 12 pass | **yes** — `001-fizzbuzz` solved with `claude-sonnet-5-5` in Docker (2026-11-26, §9.3) | yes (`4d55225`) |
 | 2. Sandbox isolation (network, CPU, memory, pids, read-only, timeouts) | done | 11 pass | **yes** — self-test 12/12 on Docker Desktop (2026-11-21) | yes (`9af52bd`, `a6d8793`) |
-| 3. Native tool calling, typed tools, `sql_query`, `search_docs` | done | 41 pass | **yes** — tasks 001–006 passed with `claude-sonnet-5-5` in Docker (2026-11-29, §8.4) | yes (`4375997`) |
-| 4. Sessions, resume, AGENTS.md, identity, audit log | done | 17 pass | **yes** — self-test 13/13, task 007, two resumes, audit chain verified (2026-12-08, §8.5) | yes (`0612099`) |
-| 5–8 | not started | — | — | — |
+| 3. Native tool calling, typed tools, `sql_query`, `search_docs` | done | 41 pass | **yes** — tasks 001–006 passed with `claude-sonnet-5-5` in Docker (2026-11-29, §9.4) | yes (`4375997`) |
+| 4. Sessions, resume, AGENTS.md, identity, audit log | done | 17 pass | **yes** — self-test 13/13, task 007, two resumes, audit chain verified (2026-12-08, §9.5) | yes (`0612099`) |
+| 5. Context: token accounting, prompt caching, output spilling, compaction | done | 16 pass | **pending** — task 008, a run with a small `--context-window` | no |
+| 6–8 | not started | — | — | — |
 
 A milestone counts as **done** only when its code is committed *and* it has been
-verified on real Docker (Section 8).
+verified on real Docker (Section 9).
 
 ---
 
@@ -104,6 +106,7 @@ verified on real Docker (Section 8).
 | `harness/sessions.py` | Session log (`session.jsonl`), workspace snapshots, replay for resume; `list` / `show` CLI. |
 | `harness/audit.py` | Hash-chained, file-locked audit log of every tool call; `verify` / `query` CLI. |
 | `harness/instructions.py` | Loads company and project `AGENTS.md` into the system prompt. |
+| `harness/context.py` | Prompt-size tracking, compaction (model or mechanical summary). |
 | `data/` | `policy.json` (identities), `docs/` (documents with access lists), `AGENTS.md` (company rules). |
 | `sandbox/Dockerfile` | The image commands run in. |
 | `tasks/` | One folder per task: `task.json` and optional `files/`. |
@@ -506,7 +509,117 @@ hashes; tampering by edit, deletion and reordering; concurrent writers; snapshot
 `docker exec`; resume after the repo moved; the CLI refusing a role change on resume. The self-test gains a 13th check: a snapshot restored into a second real container
 keeps its content and owner.
 
-## 8. Verification
+## 8. Milestone 5 — Context management
+
+**Goal:** know how large every prompt is, keep long tool outputs from flooding the context
+without losing them, shrink long conversations before they hit the model's limit, and stop
+paying full price for the part of the prompt that repeats every step.
+
+### 8.1 Token accounting (`harness/context.py`, `harness/models.py`)
+
+Every response reports the exact size of the prompt it read. The harness records it per step
+(`prompt_tokens` in each event and in the trajectory) and anchors its projection for the next
+request on it:
+
+```
+projected next prompt = last exact prompt + its output + estimate(messages added since)
+estimate(x)           = characters of x as JSON / 4
+```
+
+Only the few messages added since the last request are estimated, so the projection stays close
+to the truth without an extra request (such as a token-counting endpoint) per step.
+
+With prompt caching (§8.2), `input_tokens` counts only the uncached part. The real prompt size is
+`input_tokens + cache_creation_input_tokens + cache_read_input_tokens`; all four usage fields are
+recorded and summed per run.
+
+### 8.2 Prompt caching (Anthropic)
+
+The agent loop resends the whole conversation every step, so step *n* repeats steps 1…*n−1*.
+With one top-level field, `"cache_control": {"type": "ephemeral"}`, the API caches the prompt up to
+its last block and moves that point forward as the conversation grows. Cache reads cost 0.1× the
+input price, 5-minute cache writes 1.25×; prompts below the model's minimum length are simply
+not cached. On by default; `--no-cache` turns it off (for comparisons in Milestone 7). The run
+summary prints the tokens read from and written to the cache.
+
+### 8.3 Long tool outputs: saved, not lost (`harness/tools.py`)
+
+Above `--max-result-chars` (default 10,000), a `bash` or `read` result is written in full to
+`/workspace/.nerv/out/NNN-<tool>.txt`, and the model receives the beginning, the end and the path:
+
+```
+exit code 0
+1
+2
+...
+[... output too long: 23905 chars, 5002 lines. The full output is saved in
+/workspace/.nerv/out/001-bash.txt; page through it with read(path, offset, limit) or grep it ...]
+...
+4999
+5000
+```
+
+Before Milestone 5 the middle was cut and gone. Now the agent can `grep` the saved file or page
+through it with `read`. Other tools' results (SQL, documents) are still only cut: their size is
+already bounded (200 rows, 5 documents), and saving company data into the workspace would copy
+it out of the governed tool.
+
+### 8.4 Compaction
+
+Before each model request: if the projected prompt exceeds `--compact-at` (default 0.75) ×
+`--context-window` (default 200,000 tokens), the middle of the conversation is replaced with a
+summary.
+
+```
+before:  user(task) a1 r1 a2 r2 a3 r3 a4 r4 a5 r5             (a = assistant turn, r = tool results)
+after:   user(task + [summary of a1..r3]) a4 r4 a5 r5         --keep-turns 2
+```
+
+1. **The cut always falls just before an assistant turn,** so every `tool_use` keeps its
+   `tool_result` and user/assistant turns still alternate, as the API requires. Tested for
+   `keep_turns` 0, 1, 2 and 4.
+2. **The task stays verbatim** at the top; the summary is appended to it under a fixed header.
+3. **Two ways to summarize** (`--compaction`):
+   - `model` (default): a separate request without tools asks the model for a factual summary —
+     goal, steps, files, exact figures and errors, refusals, what is left — of at most 400 words.
+     Each tool result is cut to 1,500 characters in that request.
+   - `mechanical`: no model call; one line per tool call with its input, `ok`/`error` and the
+     start of its result. Also the fallback if the model request fails, so compaction can never
+     end a run.
+4. **Recorded everywhere:** a `compact` record in the session (which `resume` replays, so a
+   resumed session continues from the compacted history), a `compaction` record in the audit
+   log, and `compactions` in the trajectory with the step, the projected size and the limit.
+5. **Settings belong to the session:** they are stored at `start`, reused on `--resume`, and can
+   be overridden explicitly on the command line.
+
+Leak tests still hold: the summary is part of the messages, so `transcript_excludes` checks it
+like any other text the model saw.
+
+### 8.5 Task setup and task 008 (log triage)
+
+`task.json` gains `setup`: a shell command run in the sandbox after the files are copied in and
+before the agent starts.
+
+`008-log-triage` is the first operations task of the specialization. Setup runs a generator and
+deletes it, leaving `logs/app.log`: 26,875 synthetic lines (2.8 MB) for 2026-12-07 from five
+services. Hidden in it: an incident of payment-provider timeouts between 14:05 and 14:24 UTC, and
+a steadier "rate limit" error as a decoy. The agent must report the most frequent error code
+(E4031), its total (395), the service that emitted it most (payments, 328) and the peak minute
+(14:12, 50 errors), write `triage.md` with a next step, and leave the log unchanged (SHA-1 check).
+The log is far too large to read whole, so the task exercises output spilling and, with a small
+`--context-window`, compaction.
+
+### 8.6 Tests
+
+16 new tests (97 in total): prompt size with cache fields; the tracker's anchoring; the request
+body with and without `cache_control`; spilling of long outputs and errors and paging through the
+saved file; cut placement; valid conversations after compaction for several `keep_turns`; the
+mechanical summary and the fallback when the model summary fails; compaction inside a run (it
+triggers above the limit, the next request carries the summary and only the kept turns, the
+session replays to exactly what the model saw, the audit log has the event); no compaction when
+off or below the limit; resume after compaction; task setup; task 008 with a correct triage.
+
+## 9. Verification
 
 | Evidence | Proves | Status |
 |---|---|---|
@@ -517,7 +630,7 @@ keeps its content and owner.
 The unit tests deliberately do not prove isolation — only the self-test on a
 real container does.
 
-### 8.1 Self-test on real Docker — 2026-11-21
+### 9.1 Self-test on real Docker — 2026-11-21
 
 Host: MacBook Air (Apple silicon), Docker Desktop (`desktop-linux` context), image
 `nerv-sandbox:latest` built from `python:3.12-slim`.
@@ -541,13 +654,13 @@ sandbox self-test on nerv-sandbox:latest with SandboxLimits(network='none', cpus
 
 Notes:
 - The out-of-memory kill was identified from the cgroup `memory.events` counter,
-  so the two host-dependent details flagged in Section 10 both work on this host.
+  so the two host-dependent details flagged in Section 11 both work on this host.
 - The process limit stopped new processes at 251 of 256; the remaining slots were
   taken by the shell, Python and the container's own `sleep`.
 - `nproc` reports 8 (the host's cores) while the cgroup quota is
   `100000 100000` = 1 CPU: the limit is a time quota, not a change in visible cores.
 
-### 8.2 First real run — attempt 2026-11-21
+### 9.2 First real run — attempt 2026-11-21
 
 The run ended after 0.3 s with `exit_status: error`:
 `URLError: [SSL: CERTIFICATE_VERIFY_FAILED] … unable to get local issuer certificate`.
@@ -558,7 +671,7 @@ behaved as designed: it stopped, recorded the reason and the limits in the
 trajectory, and the check failed (`fizzbuzz.py` not found). A second attempt
 returned HTTP 401 (`invalid x-api-key`): the key was still a placeholder.
 
-### 8.3 First successful run — 2026-11-26
+### 9.3 First successful run — 2026-11-26
 
 ```
 001-fizzbuzz: submitted in 4 steps, 13.828s, 3090 in / 904 out tokens, check PASSED
@@ -587,7 +700,7 @@ Observations:
 
 ---
 
-### 8.4 Milestone 3 real runs — 2026-11-29
+### 9.4 Milestone 3 real runs — 2026-11-29
 
 All six tasks passed on the first attempt with `claude-sonnet-5-5`, native tool calling, Docker
 sandbox with the default limits.
@@ -605,7 +718,7 @@ sandbox with the default limits.
 Observations:
 
 1. **Tool calling removed the format problem.** The same fizzbuzz task took 4 steps and 13.8 s
-   with the text protocol (§8.3, one format error) and 2 steps and 5.0 s with native tools: the
+   with the text protocol (§9.3, one format error) and 2 steps and 5.0 s with native tools: the
    model wrote the file and tested it in one turn.
 2. **The model issues several calls per turn.** 001 (write + bash), 002 (read, read, bash),
    003 (two queries) and 005 (three searches per turn, twice). These run sequentially today;
@@ -627,13 +740,13 @@ Observations:
    model noticed and fixed the line with `sed` through `bash` before running the tests. The tool
    behaved as specified; the lesson is that `edit` is only as precise as the `old` text given.
 
-### 8.5 Milestone 4 verification — 2026-12-08
+### 9.5 Milestone 4 verification — 2026-12-08
 
 Host: HP Z1 Entry Tower G6, Ubuntu 26.04.1, Docker Engine 29.10.1 (cgroup v2, 16 CPUs),
 Python 3.14.4; model `claude-sonnet-5-5`. A second host, so isolation is now verified on
-Docker Desktop (macOS, §8.1) and on Docker Engine (Linux).
+Docker Desktop (macOS, §9.1) and on Docker Engine (Linux).
 
-**Self-test: 13/13**, identical to §8.1 plus the new check:
+**Self-test: 13/13**, identical to §9.1 plus the new check:
 
 ```
 PASS  CPU quota set  (16 100000 100000)
@@ -673,7 +786,7 @@ Observations:
 4. **Identity is asserted:** the user recorded is the OS account of the machine
    (`claudio-molinillo`) because `--user` was not given. On a shared machine, pass `--user`.
 
-## 9. Design decisions
+## 10. Design decisions
 
 | Decision | Alternatives | Reason |
 |---|---|---|
@@ -699,10 +812,16 @@ Observations:
 | Audit stores result hashes, not results | Store full results | The audit log must not become a second copy of the protected data. |
 | Hash chain + `flock` | Plain log; a database | Tampering is detectable with 20 lines of code; concurrent writers stay consistent. |
 | AGENTS.md advisory, policy enforced | Let instructions grant access | Instructions are text the model may ignore or an attacker may write; access control cannot depend on them. |
+| Projection anchored on the API's exact usage | A token-counting request per step; a tokenizer library | Exact where it matters, no extra requests, no dependency. |
+| Save long outputs to a file, show head + tail + path | Cut the middle | Nothing is lost; the agent can grep or page through it. |
+| Compact the middle, keep the task and the last turns | Drop old turns; summarize everything | The goal and the most recent state are what the next step needs. |
+| Cut only before an assistant turn | Cut anywhere | The API rejects a `tool_result` without its `tool_use` and requires alternating turns. |
+| Mechanical summary as fallback | Fail the run | Compaction is an optimisation; it must never end a run. |
+| Automatic prompt caching (one top-level field) | Manual breakpoints | The API moves the breakpoint as the conversation grows; nothing to maintain. |
 
 ---
 
-## 10. Known limitations
+## 11. Known limitations
 
 - Isolation is verified on Docker Desktop; on other hosts, two details depend on the host:
   the `uid=` option on the `/home/agent` tmpfs, and whether `memory.events` is
@@ -715,6 +834,13 @@ Observations:
   file; anchoring the latest hash elsewhere (e.g. a git commit or a remote service) would.
 - Workspace snapshots above 50 MB are skipped; such a session resumes from the task's files.
 - The text protocol (`--protocol text`) has no sessions or audit records.
+- Token estimates between requests are characters / 4: rough for code or non-English text, but
+  only a few messages are ever estimated.
+- The default window (200,000 tokens) is not read from the model; set `--context-window` per model.
+- A summary loses detail; numbers the summary omits are gone from the context (they remain in
+  the session log and the trajectory).
+- Saved outputs in `/workspace/.nerv/out/` are part of the workspace snapshot and count toward its
+  50 MB limit.
 - `search_docs` is keyword scoring, not semantic search.
 - The synthetic database depends on CPython's `random` implementation; the task answers were
   checked identical on CPython 3.10 and 3.13.
@@ -727,7 +853,7 @@ Observations:
 
 ---
 
-## 11. Roadmap
+## 12. Roadmap
 
 Original estimates in hours; specialization items added.
 
@@ -737,14 +863,14 @@ Original estimates in hours; specialization items added.
 | 2 | Sandbox isolation | Guardrails for operational tasks | 5 |
 | 3 | Native tool calling: typed `read`, `write`, `edit`, `bash` — **done, verified** | `sql_query` (authorizer, per-identity columns) and `search_docs` (access lists) — **done** | 8 + |
 | 4 | Sessions (JSONL), resume, `AGENTS.md` — **done, verified** | Identity (user + role) per session; hash-chained audit log of every tool call — **done** | 5 + |
-| 5 | Context: output truncation, token counting, compaction | — | 6 |
+| 5 | Context: token accounting, output spilling, compaction, prompt caching — **done** | Log-triage task over a 2.8 MB log | 6 |
 | 6 | Concurrency: `asyncio.gather` tool calls, sub-agents + semaphore, 429 retries | Multi-agent pipeline (coordinator + parallel investigators) for log triage | 10 |
 | 7 | Evaluation: 15–20 auto-checked tasks; success rate, cost, time, speedup | Task suite: SQL questions on a synthetic company DB, ACL leak tests (pass = nothing unauthorized revealed), log triage | 8 + |
 | 8 | GitHub: docker compose, Actions CI running the benchmark, README, demo | — | 6 |
 
 ---
 
-## 12. How to run
+## 13. How to run
 
 ```bash
 docker build -t nerv-sandbox:latest sandbox/
@@ -760,11 +886,14 @@ python3 -m harness.run tasks/006-sql-hr --identity analyst --user maria
 python3 -m harness.run --resume <session> --message "Now also ..."
 python3 -m harness.sessions list
 python3 -m harness.audit verify
+python3 -m harness.run tasks/008-log-triage
+python3 -m harness.run tasks/008-log-triage --context-window 20000 --keep-turns 2
+python3 -m harness.run tasks/008-log-triage --no-cache
 ```
 
 ---
 
-## 13. Changelog
+## 14. Changelog
 
 | Date | Change |
 |---|---|
@@ -778,10 +907,11 @@ python3 -m harness.audit verify
 | 2026-11-29 | **Milestone 3 verified:** tasks 001–006 passed with `claude-sonnet-5-5` in Docker (17 steps, 31.4 s, 20,239 / 3,209 tokens, 10/10 checks). Committed `4375997`. |
 | 2026-12-08 | **Milestone 4 code:** session log + workspace snapshots, `--resume` / `--message`, company and project `AGENTS.md`, user + role per session with `--identity` override, hash-chained file-locked audit log with `verify` / `query`, task 007, self-test check 13. 81 tests. |
 | 2026-12-08 | **Milestone 4 verified** on a second host (Ubuntu, Docker Engine): self-test 13/13, task 007 passed, `006 --identity analyst` denied, two resumes across three containers, audit chain of 18 records intact. Committed `0612099`. |
+| 2026-12-08 | **Milestone 5 code:** prompt-size tracking anchored on API usage, Anthropic prompt caching, long `bash`/`read` outputs saved to `.nerv/out`, compaction (model or mechanical summary) logged in session and audit, task `setup`, task 008 log triage. 97 tests. |
 
 ---
 
-## 14. References
+## 15. References
 
 - Google Cloud, *What is an agent harness?* — https://cloud.google.com/discover/agent-harness
 - mini-SWE-agent — https://github.com/SWE-agent/mini-swe-agent

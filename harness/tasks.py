@@ -7,6 +7,8 @@ task.json fields:
   checks        (Milestone 3) a list of typed checks, all must pass (see checks.py)
   tools         tool names offered to the model; default: read, write, edit, bash
   identity      who the agent acts as for company data: analyst | hr | admin
+  setup         (Milestone 5) shell command run in the sandbox before the agent starts, e.g. to
+                generate large input files; the agent never sees it
   max_steps     default 30
 """
 from __future__ import annotations
@@ -28,6 +30,7 @@ class Task:
     tools: list[str] = field(default_factory=lambda: list(DEFAULT_TOOLS))
     identity: str | None = None
     path: Path | None = None
+    setup: str | None = None
 
     @property
     def check(self) -> str | None:
@@ -54,4 +57,5 @@ def load_task(path: str | Path) -> Task:
         tools=spec.get("tools", list(DEFAULT_TOOLS)),
         identity=spec.get("identity"),
         path=path.resolve(),
+        setup=spec.get("setup"),
     )

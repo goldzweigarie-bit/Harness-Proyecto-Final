@@ -24,6 +24,7 @@ harness/        the harness
   sessions.py   session log (session.jsonl), workspace snapshots, resume; `list` / `show`
   audit.py      hash-chained audit log of every tool call; `verify` / `query`
   instructions.py  loads company and project AGENTS.md into the system prompt
+  context.py    prompt-size tracking and compaction of long conversations
   sandbox.py    DockerSandbox (docker run + docker exec, with limits), LocalSandbox (tests only)
   selftest.py   checks against a real container that every limit is enforced
   tasks.py      task loader
@@ -48,6 +49,7 @@ python3 -m harness.run tasks/003-sql-revenue
 Tasks: `001-fizzbuzz`, `002-edit-bugfix` (general tools); `003-sql-revenue`, `004-sql-denied`,
 `006-sql-hr` (governed SQL as `analyst` or `hr`); `005-docs-acl` (access-controlled documents).
 `007-agents-md` passes only if the agent follows the project's `AGENTS.md`.
+`008-log-triage` asks for the cause of an error spike in a 2.8 MB synthetic log.
 `--protocol text` runs the Milestone 1 text protocol instead of native tool calling.
 
 Sessions, identity and audit:
@@ -59,6 +61,11 @@ python3 -m harness.sessions list
 python3 -m harness.audit query --outcome denied
 python3 -m harness.audit verify
 ```
+
+Context: every run reports its largest prompt and the cached tokens. Long `bash`/`read` outputs
+are saved to `/workspace/.nerv/out/`; above 75% of `--context-window` the conversation is
+compacted (`--compaction model|mechanical|off`, `--keep-turns`). `--no-cache` disables
+Anthropic prompt caching.
 
 Output looks like:
 
@@ -136,7 +143,7 @@ cgroup `memory.events` counter.
 - [x] 2. Docker hardening (`--network none`, CPU/mem limits, timeouts)
 - [x] 3. Native tool calling with typed read/write/edit/bash, `sql_query`, `search_docs`
 - [x] 4. Sessions (JSONL), resume, AGENTS.md, identity, hash-chained audit log
-- [ ] 5. Context: output truncation, token counting, compaction
+- [x] 5. Context: token accounting, output spilling, compaction, prompt caching
 - [ ] 6. Concurrency: `asyncio.gather` tool calls, subagents + Semaphore, 429 retries
 - [ ] 7. Evaluation: 15–20 auto-checked tasks; success rate, cost, time, speedup
 - [ ] 8. GitHub: docker compose, Actions CI running the benchmark, demo

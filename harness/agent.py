@@ -61,9 +61,12 @@ class Result:
     steps: int
     messages: list[dict]
     events: list[dict] = field(default_factory=list)
-    usage: dict = field(default_factory=lambda: {"input_tokens": 0, "output_tokens": 0})
+    usage: dict = field(default_factory=lambda: {"input_tokens": 0, "output_tokens": 0,
+                                                 "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0})
     error: str | None = None
     final_answer: str | None = None
+    compactions: list[dict] = field(default_factory=list)   # Milestone 5
+    prompt_tokens: list[int] = field(default_factory=list)  # exact prompt size of each model request
 
 
 def run_agent(model, sandbox, task: str, max_steps: int = 30, cmd_timeout: int = 60) -> Result:
@@ -129,7 +132,7 @@ def _short(value, limit: int = 300) -> str:
 
 def run_agent_tools(model, tools: dict, ctx, task: str | None = None, max_steps: int = 30, *,
                     system: str | None = None, messages: list | None = None,
-                    on_message=None, on_step=None) -> Result:
+                    on_message=None, on_step=None, context=None, on_compact=None) -> Result:
     """The loop with typed tools. One step = one model call plus the tool calls it requested.
 
     The model ends the run by answering without a tool call; that text is the final answer.
@@ -140,6 +143,11 @@ def run_agent_tools(model, tools: dict, ctx, task: str | None = None, max_steps:
       on_message  called with every message appended (the session log)
       on_step     called with the step number after each completed step (workspace snapshot)
       ctx.audit   when set, every tool call is written to the audit log
+
+    Milestone 5:
+      context     a context.ContextConfig; before each model call the projected prompt size is
+                  checked and, above the limit, older turns are compacted into a summary
+      on_compact  called with the compaction record (session log, audit log)
     """
     from .tools import ToolResult, run_tool  # local import keeps the text protocol free of tool code
 
@@ -156,16 +164,35 @@ def run_agent_tools(model, tools: dict, ctx, task: str | None = None, max_steps:
 
     if not messages:
         add({"role": "user", "content": task})
+    from .context import ContextTracker, compact, estimate
+    from .models import tool_specs_anthropic
+    tracker = ContextTracker(base=estimate(system) + estimate(tool_specs_anthropic(tool_list)))
     for step in range(1, max_steps + 1):
         res.steps = step
+        compaction = None
+        if context is not None and context.mode != "off" and tracker.projected(messages) > context.limit:
+            projected = tracker.projected(messages)
+            compaction = compact(model, messages, context)
+            if compaction:
+                compaction.update(step=step, projected_before=projected, limit=context.limit)
+                tracker.reset()
+                for k in res.usage:
+                    res.usage[k] += compaction["summary_usage"].get(k, 0)
+                res.compactions.append({k: v for k, v in compaction.items() if k != "first"})
+                if on_compact:
+                    on_compact(compaction)
         t0 = time.monotonic()
         try:
             turn = model.query_tools(system, messages, tool_list)
         except Exception as e:
             res.exit_status, res.error = "error", f"{type(e).__name__}: {e}"
             break
+        sent = tracker.record(turn.usage, len(messages))
+        res.prompt_tokens.append(sent)
         event = {"step": step, "model_s": round(time.monotonic() - t0, 3), "usage": turn.usage,
-                 "stop_reason": turn.stop_reason, "calls": []}
+                 "prompt_tokens": sent, "stop_reason": turn.stop_reason, "calls": []}
+        if compaction:
+            event["compacted"] = {k: compaction[k] for k in ("removed_messages", "method", "projected_before")}
         for k in res.usage:
             res.usage[k] += turn.usage.get(k, 0)
 
