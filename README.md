@@ -89,6 +89,10 @@ Free and offline: `--provider ollama` uses a local model through
 [Ollama](https://ollama.com) (`ollama pull qwen2.5-coder:7b` first). No key, no
 credits. Override the model with `--model` or `OLLAMA_MODEL`.
 
+NVIDIA: `--provider nvidia` runs `nvidia/nemotron-3.5-lightning-30b-a3b` through NVIDIA's API
+catalog (set `NVIDIA_API_KEY`). The answer is streamed; `--show-stream` prints the model's
+reasoning and text live, `--no-thinking` turns reasoning off.
+
 Run the tests: `python3 -m pytest -q` (no Docker needed)
 
 Check the sandbox's isolation against real Docker (no API key needed):

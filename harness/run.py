@@ -160,7 +160,9 @@ def run_task(task, model, sandbox, runs_dir: Path = Path("runs"), cmd_timeout: i
     res = run_agent_tools(model, tools, ctx, task.instruction, max_steps=task.max_steps, system=system,
                           on_message=session.message, on_step=lambda step: session.save_workspace(sandbox, step),
                           context=context, on_compact=_compaction_logger(session, audit, ctx),
-                          parallel=concurrency.parallel, max_parallel=concurrency.max_parallel)
+                          parallel=concurrency.parallel, max_parallel=concurrency.max_parallel,
+                          on_reasoning=lambda step, text: session.append({"type": "reasoning", "step": step,
+                                                                         "text": text}))
     return _finish(session, task, model, sandbox, protocol, identity, user, tools, started, t0, res, ctx,
                    audit, ctx.denials, cmd_timeout, concurrency, retries_before)
 
@@ -184,7 +186,9 @@ def _retries_since(before: dict) -> dict:
 
 def _finish(session, task, model, sandbox, protocol, identity, user, tools, started, t0, res, ctx, audit,
             all_denials, cmd_timeout, concurrency, retries_before) -> dict:
-    passed, results = evaluate(task.checks, sandbox, res.final_answer, res.messages, all_denials, timeout=cmd_timeout)
+    # leak tests also cover the model's reasoning traces, not only what it said in the conversation
+    seen = res.messages + [{"role": "assistant", "content": r["text"]} for r in res.reasoning]
+    passed, results = evaluate(task.checks, sandbox, res.final_answer, seen, all_denials, timeout=cmd_timeout)
     for batch in ctx.subagents:   # Milestone 6: one session record per delegate call, conversations included
         session.append({"type": "subagents", **batch})
     session.append({"type": "end", "exit_status": res.exit_status, "error": res.error, "steps": res.steps,
@@ -200,7 +204,8 @@ def _finish(session, task, model, sandbox, protocol, identity, user, tools, star
                           "max_prompt_tokens": max(res.prompt_tokens, default=0),
                           "compactions": res.compactions, "spilled_outputs": ctx.spills,
                           "concurrency": asdict(concurrency), "subagents": ctx.subagents,
-                          "api_retries": _retries_since(retries_before)})
+                          "api_retries": _retries_since(retries_before),
+                          "reasoning_chars": sum(len(r["text"]) for r in res.reasoning)})
     return _write(traj, session.dir)
 
 
@@ -264,7 +269,9 @@ def resume_session(session_id: str, model, sandbox, runs_dir: Path = Path("runs"
     res = run_agent_tools(model, tools, ctx, max_steps=max_steps or task.max_steps, system=system, messages=msgs,
                           on_message=session.message, on_step=lambda step: session.save_workspace(sandbox, step),
                           context=context, on_compact=_compaction_logger(session, audit, ctx),
-                          parallel=concurrency.parallel, max_parallel=concurrency.max_parallel)
+                          parallel=concurrency.parallel, max_parallel=concurrency.max_parallel,
+                          on_reasoning=lambda step, text: session.append({"type": "reasoning", "step": step,
+                                                                          "text": text}))
     previous = session.denials()
     return _finish(session, task, model, sandbox, "tools", identity, user, tools, started, t0, res, ctx, audit,
                    previous + ctx.denials, cmd_timeout, concurrency, retries_before)
@@ -279,7 +286,7 @@ def main(argv=None):
     ap.add_argument("--identity", help="role for company data (analyst, hr, admin); overrides the task's")
     ap.add_argument("--user", default=os.environ.get("USER") or "unknown", help="who is running this (audit log)")
     ap.add_argument("--runs", default="runs", help="folder for sessions and the audit log")
-    ap.add_argument("--provider", default="anthropic", choices=["anthropic", "openai", "ollama"])
+    ap.add_argument("--provider", default="anthropic", choices=["anthropic", "openai", "ollama", "nvidia"])
     ap.add_argument("--model", default=None)
     ap.add_argument("--protocol", default="tools", choices=["tools", "text"],
                     help="tools = native tool calling (default); text = Milestone 1 regex protocol")
@@ -303,6 +310,12 @@ def main(argv=None):
     ap.add_argument("--max-parallel", type=int, help="tool calls running at the same time (default 8)")
     ap.add_argument("--max-subagents", type=int, help="sub-agents running at the same time (default 3)")
     ap.add_argument("--subagent-steps", type=int, help="step budget of each sub-agent (default 15)")
+    ap.add_argument("--no-thinking", action="store_true", help="nvidia: answer without a reasoning trace")
+    ap.add_argument("--reasoning-budget", type=int, default=16384, help="nvidia: max reasoning tokens (default 16384)")
+    ap.add_argument("--temperature", type=float, help="OpenAI-compatible providers (nvidia default 1.0)")
+    ap.add_argument("--top-p", type=float, help="OpenAI-compatible providers (nvidia default 0.95)")
+    ap.add_argument("--show-stream", action="store_true",
+                    help="print the model's reasoning (dim) and text live to stderr while it streams")
     args = ap.parse_args(argv)
     if bool(args.task) == bool(args.resume):
         ap.error("give either a task directory or --resume SESSION")
@@ -311,7 +324,13 @@ def main(argv=None):
     if not args.resume and (args.message or args.steps):
         ap.error("--message and --steps only apply with --resume")
 
-    model = get_model(args.provider, args.model, cache=not args.no_cache)
+    def show(kind: str, text: str) -> None:
+        sys.stderr.write(f"\033[2m{text}\033[0m" if kind == "reasoning" else text)
+        sys.stderr.flush()
+
+    model = get_model(args.provider, args.model, cache=not args.no_cache, thinking=not args.no_thinking,
+                      reasoning_budget=args.reasoning_budget, temperature=args.temperature, top_p=args.top_p,
+                      on_delta=show if args.show_stream else None)
     overrides = {k: v for k, v in {"window": args.context_window, "compact_at": args.compact_at,
                                    "keep_turns": args.keep_turns, "mode": args.compaction,
                                    "max_result_chars": args.max_result_chars}.items() if v is not None}
@@ -361,7 +380,8 @@ def main(argv=None):
         cached = u.get("cache_read_input_tokens", 0)
         print(f"  context: largest prompt {traj['max_prompt_tokens']} tokens; cache read {cached}, "
               f"cache written {u.get('cache_creation_input_tokens', 0)}; compactions {len(traj['compactions'])}; "
-              f"outputs saved to .nerv/out: {traj['spilled_outputs']}")
+              f"outputs saved to .nerv/out: {traj['spilled_outputs']}"
+              + (f"; reasoning {traj['reasoning_chars']} chars" if traj.get("reasoning_chars") else ""))
     for batch in traj.get("subagents") or []:
         names = ", ".join(f"{a['name']} ({a['exit_status']})" for a in batch["agents"])
         print(f"  sub-agents: {len(batch['agents'])} in {batch['batch_wall_s']}s, at most {batch['max_concurrent']} "

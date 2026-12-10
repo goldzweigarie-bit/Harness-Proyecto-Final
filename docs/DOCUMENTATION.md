@@ -407,6 +407,35 @@ check). Each event lists its calls: name, input (shortened), `is_error`, executi
 the start of the result. Run folders now end in a random suffix, so two runs started in the
 same second (e.g. in parallel) no longer overwrite each other.
 
+### 6.8 Streaming and reasoning models: NVIDIA Nemotron (added 2026-12-10)
+
+`--provider nvidia` runs the agent on `nvidia/nemotron-3.5-lightning-30b-a3b` through NVIDIA's API
+catalog (`https://integrate.api.nvidia.com/v1`, key in `NVIDIA_API_KEY`). It is a 30B
+mixture-of-experts model (3B active parameters) with tool calling, and it reasons before it answers.
+
+| Setting | Value | Flag |
+|---|---|---|
+| Endpoint | OpenAI-compatible `/chat/completions` | `NVIDIA_BASE_URL` to change |
+| Reasoning | `chat_template_kwargs.enable_thinking = true`, `reasoning_budget = 16384` | `--no-thinking`, `--reasoning-budget` |
+| Sampling | `temperature = 1.0`, `top_p = 0.95` (NVIDIA's recommendation) | `--temperature`, `--top-p` |
+| Output | `max_tokens = 16384`, streamed | `--show-stream` prints it live |
+
+1. **Same request as NVIDIA's `openai` SDK example, without the SDK.** The parameters the SDK
+   passes in `extra_body` are merged into the JSON body; the stream is read with `urllib`. The
+   project keeps its zero-dependency rule.
+2. **Streaming (server-sent events).** `read_sse` assembles the answer from `data:` chunks: text
+   from `delta.content`, the reasoning trace from `delta.reasoning_content`, tool calls from
+   fragments keyed by `index` (id and name once, JSON arguments in pieces), and the usage from the
+   last chunk (`stream_options.include_usage`). Streaming is what lets a 16,384-token reasoning
+   trace arrive without the request timing out, and `--show-stream` shows the reasoning (dim) and
+   the answer as they are generated.
+3. **The reasoning trace is recorded, not sent back.** It goes to the session log (`reasoning`
+   records, shown by `sessions show`) and its length to the trajectory; the conversation sent to
+   the model contains only answers and tool calls.
+4. **Leak tests cover the reasoning too:** `transcript_excludes` checks the traces as well as the
+   messages, so data that reached the model only in its own thinking still fails the test.
+5. Any OpenAI-compatible provider can stream now; `nvidia` is the preset that turns it on.
+
 ## 7. Milestone 4 — Sessions, AGENTS.md, identity and audit
 
 **Goal:** a run is a durable, resumable session; the agent receives company and project
@@ -1115,6 +1144,8 @@ Observations:
 | Wilson interval for success rates | Raw percentage | With 19 tasks, 19/19 and 17/19 are not clearly different; the interval shows it. |
 | Unknown model price = "n/a" | Guess a price | A wrong cost is worse than a missing one. |
 | Benchmark runs concurrently with the same pattern as sub-agents | A separate process pool | One concurrency model in the whole project; runs are I/O-bound. |
+| NVIDIA provider through `urllib`, not the `openai` SDK | `from openai import OpenAI` as in NVIDIA's example | Same endpoint and parameters; keeps zero dependencies; the SSE parser is 50 lines and tested. |
+| Reasoning traces logged, not resent | Send them back each turn | Saves context; the API does not need them; they stay auditable in the session log. |
 
 ---
 
@@ -1138,6 +1169,10 @@ Observations:
   the session log and the trajectory).
 - Saved outputs in `/workspace/.nerv/out/` are part of the workspace snapshot and count toward its
   50 MB limit.
+- Reasoning traces are stored in full in the session log; for an enterprise identity they may
+  mention data that identity was allowed to see, exactly like the conversation itself.
+- The NVIDIA API catalog is a trial service under NVIDIA's own terms; prompt caching and its
+  savings (§8.2) apply only to Anthropic.
 - `search_docs` is keyword scoring, not semantic search.
 - The synthetic database depends on CPython's `random` implementation; the task answers were
   checked identical on CPython 3.10 and 3.13.
@@ -1203,6 +1238,8 @@ python3 -m harness.bench_concurrency                               # speedup, no
 python3 -m harness.bench                                           # whole suite, real model
 python3 -m harness.bench --model-kind oracle --local               # whole suite, reference solutions
 python3 -m harness.bench --compare-jobs 1,4 --model-kind oracle --local --oracle-latency 0.3
+python3 -m harness.run tasks/006-sql-hr --provider nvidia --show-stream
+python3 -m harness.run tasks/008-log-triage --provider nvidia --no-thinking
 ```
 
 ---
@@ -1225,6 +1262,7 @@ python3 -m harness.bench --compare-jobs 1,4 --model-kind oracle --local --oracle
 | 2026-12-08 | **Milestone 6 code:** concurrent tool calls (`asyncio.gather`, `Semaphore`, `parallel_safe` batches, per-call context), `delegate` tool with parallel sub-agents, full-jitter backoff and retry stats, `tool_called` check, task 009, speedup benchmark. 114 tests. |
 | 2026-12-08 | **Milestone 7 code:** tasks 010–019 (19 in total) with categories, `solution.json` reference runs, `OracleModel` / `NullModel`, cost from `data/pricing.json`, `harness.bench` (success with Wilson CI, cost, time, three speedups, `--compare-jobs`, `--min-success`). 164 tests. |
 | 2026-12-08 | **Milestone 5 verified:** task 008 passed in 3 real runs; prompt caching cut input cost by 59% and 81%; two compactions (model summaries) in a run with a 4,000-token window, check still passed. Committed `133eb90`. |
+| 2026-12-10 | **NVIDIA provider:** `--provider nvidia` (Nemotron 3.5 Lightning via NVIDIA's API catalog) with streaming (SSE), reasoning traces recorded in the session and covered by leak tests, `--show-stream`, `--no-thinking`, `--reasoning-budget`, `--temperature`, `--top-p`. 103 tests. |
 
 ---
 
@@ -1235,5 +1273,6 @@ python3 -m harness.bench --compare-jobs 1,4 --model-kind oracle --local --oracle
 - M. Zechner, *Pi coding agent* — https://www.mariozechner.at/posts/2025-11-30-pi-coding-agent/
 - Arize, *How Hermes implements an open-source agent harness architecture* — https://arize.com/blog/how-hermes-implements-open-source-agent-harness-architecture/
 - Prime Intellect, *Prime Agent* — https://primeintellect.ai/blog/prime-agent
+- NVIDIA, *nemotron-3.5-lightning-30b-a3b* — https://build.nvidia.com/nvidia/nemotron-3.5-lightning-30b-a3b
 - Amp, *How to build an agent* — https://ampcode.com/how-to-build-an-agent
 - Course page: *Secuencial, concurrente, paralelo* — https://rayalucaria.org/fdd_o26/computo-y-concurrencia/secuencial-concurrente-paralelo/index.html

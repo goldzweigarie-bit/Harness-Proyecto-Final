@@ -67,6 +67,7 @@ class Result:
     final_answer: str | None = None
     compactions: list[dict] = field(default_factory=list)   # Milestone 5
     prompt_tokens: list[int] = field(default_factory=list)  # exact prompt size of each model request
+    reasoning: list[dict] = field(default_factory=list)      # {"step", "text"} from thinking models
 
 
 def run_agent(model, sandbox, task: str, max_steps: int = 30, cmd_timeout: int = 60) -> Result:
@@ -133,7 +134,8 @@ def _short(value, limit: int = 300) -> str:
 def run_agent_tools(model, tools: dict, ctx, task: str | None = None, max_steps: int = 30, *,
                     system: str | None = None, messages: list | None = None,
                     on_message=None, on_step=None, context=None, on_compact=None,
-                    parallel: str = "safe", max_parallel: int = 8) -> Result:
+                    parallel: str = "safe", max_parallel: int = 8, on_reasoning=None) -> Result:
+
     """The loop with typed tools. One step = one model call plus the tool calls it requested.
 
     The model ends the run by answering without a tool call; that text is the final answer.
@@ -155,6 +157,8 @@ def run_agent_tools(model, tools: dict, ctx, task: str | None = None, max_steps:
       context     a context.ContextConfig; before each model call the projected prompt size is
                   checked and, above the limit, older turns are compacted into a summary
       on_compact  called with the compaction record (session log, audit log)
+      on_reasoning  called with (step, text) when a thinking model returns a reasoning trace; the
+                  trace is recorded but never sent back to the model
     """
     from .concurrency import run_calls  # local import keeps the text protocol free of tool code
 
@@ -200,6 +204,11 @@ def run_agent_tools(model, tools: dict, ctx, task: str | None = None, max_steps:
                  "prompt_tokens": sent, "stop_reason": turn.stop_reason, "calls": []}
         if compaction:
             event["compacted"] = {k: compaction[k] for k in ("removed_messages", "method", "projected_before")}
+        if turn.reasoning:
+            event["reasoning_chars"] = len(turn.reasoning)
+            res.reasoning.append({"step": step, "text": turn.reasoning})
+            if on_reasoning:
+                on_reasoning(step, turn.reasoning)
         for k in res.usage:
             res.usage[k] += turn.usage.get(k, 0)
 

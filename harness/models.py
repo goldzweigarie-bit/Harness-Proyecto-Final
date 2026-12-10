@@ -79,6 +79,7 @@ class Turn:
     stop_reason: str            # "tool_use" | "end_turn" | "max_tokens" | ...
     usage: dict
     content: list[dict] = field(default_factory=list)   # the assistant turn, internal format
+    reasoning: str = ""         # reasoning trace of a thinking model; recorded, never sent back
 
 
 USAGE_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
@@ -159,14 +160,14 @@ def from_openai_message(msg: dict) -> tuple[str, list[ToolCall]]:
     return msg.get("content") or "", calls
 
 
-def _post_json(url: str, headers: dict, body: dict, retries: int = 4, timeout: int = 120) -> dict:
-    """POST JSON, retrying on rate limits and server errors. `timeout` is per request, in seconds."""
+def _open(url: str, headers: dict, body: dict, retries: int = 4, timeout: int = 120):
+    """POST JSON and return the open response, retrying on rate limits and server errors.
+    Retries happen only before any of the response is read, so a stream is never replayed."""
     data = json.dumps(body).encode()
     for attempt in range(retries + 1):
         req = urllib.request.Request(url, data=data, headers={"content-type": "application/json", **headers})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.loads(r.read())
+            return urllib.request.urlopen(req, timeout=timeout)
         except urllib.error.HTTPError as e:
             if e.code in RETRY_STATUS and attempt < retries:
                 wait = backoff(attempt, e.headers.get("retry-after") if e.headers else None)
@@ -174,6 +175,62 @@ def _post_json(url: str, headers: dict, body: dict, retries: int = 4, timeout: i
                 _sleep(wait)
                 continue
             raise RuntimeError(f"HTTP {e.code} from {url}: {e.read().decode(errors='replace')[:500]}") from None
+
+
+def _post_json(url: str, headers: dict, body: dict, retries: int = 4, timeout: int = 120) -> dict:
+    """POST JSON, retrying on rate limits and server errors. `timeout` is per request, in seconds."""
+    with _open(url, headers, body, retries, timeout) as r:
+        return json.loads(r.read())
+
+
+def read_sse(lines, on_delta=None) -> dict:
+    """Assemble an OpenAI-style streamed chat completion (server-sent events) into one result.
+
+    Each `data:` line is a JSON chunk; the stream ends with `data: [DONE]`. Text arrives in
+    delta.content, a thinking model's trace in delta.reasoning_content (or delta.reasoning), and
+    tool calls in fragments keyed by `index`: the id and name once, the JSON arguments in pieces.
+    The usage comes in a last chunk with no choices (stream_options.include_usage).
+    on_delta(kind, text) is called for every piece, kind = "reasoning" | "content", to show it live.
+    """
+    content, reasoning, calls = [], [], {}
+    finish, usage = None, {}
+    for raw in lines:
+        line = (raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else raw).strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        chunk = json.loads(data)
+        if chunk.get("error"):
+            raise RuntimeError(f"error in stream: {json.dumps(chunk['error'])[:500]}")
+        if chunk.get("usage"):
+            usage = chunk["usage"]
+        for choice in chunk.get("choices") or []:
+            delta = choice.get("delta") or {}
+            r = delta.get("reasoning_content") or delta.get("reasoning")
+            if r:
+                reasoning.append(r)
+                if on_delta:
+                    on_delta("reasoning", r)
+            if delta.get("content"):
+                content.append(delta["content"])
+                if on_delta:
+                    on_delta("content", delta["content"])
+            for tc in delta.get("tool_calls") or []:
+                entry = calls.setdefault(tc.get("index", len(calls)), {"id": None, "name": "", "arguments": ""})
+                if tc.get("id"):
+                    entry["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                entry["name"] += fn.get("name") or ""
+                entry["arguments"] += fn.get("arguments") or ""
+            if choice.get("finish_reason"):
+                finish = choice["finish_reason"]
+    message = {"content": "".join(content),
+               "tool_calls": [{"id": c["id"], "type": "function",
+                               "function": {"name": c["name"], "arguments": c["arguments"] or "{}"}}
+                              for _, c in sorted(calls.items())]}
+    return {"message": message, "reasoning": "".join(reasoning), "finish_reason": finish, "usage": usage}
 
 
 class AnthropicModel:
@@ -211,44 +268,59 @@ class AnthropicModel:
 
 
 class OpenAICompatModel:
-    """Any /chat/completions endpoint: OpenAI, OpenRouter, Ollama, vLLM..."""
+    """Any /chat/completions endpoint: OpenAI, OpenRouter, Ollama, vLLM, NVIDIA NIM...
+
+    stream=True reads the answer as server-sent events (needed for long reasoning traces, and lets
+    on_delta show it live). extra_body is merged into the request as-is, for provider-specific
+    options such as NVIDIA's chat_template_kwargs and reasoning_budget.
+    """
 
     def __init__(self, model: str, base_url: str | None = None, api_key: str | None = None, max_tokens: int = 4096,
-                 request_timeout: int = 120):
+                 request_timeout: int = 120, *, stream: bool = False, temperature: float | None = None,
+                 top_p: float | None = None, extra_body: dict | None = None, on_delta=None):
         self.name = model
         self.max_tokens = max_tokens
         self.request_timeout = request_timeout
         self.base_url = (base_url or os.environ.get("OPENAI_BASE_URL", "https://api.openai.com/v1")).rstrip("/")
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY", "none")
+        self.stream, self.temperature, self.top_p = stream, temperature, top_p
+        self.extra_body = extra_body or {}
+        self.on_delta = on_delta
+
+    def _complete(self, messages: list[dict], tools=None) -> dict:
+        body = {"model": self.name, "max_tokens": self.max_tokens, "messages": messages, **self.extra_body}
+        if self.temperature is not None:
+            body["temperature"] = self.temperature
+        if self.top_p is not None:
+            body["top_p"] = self.top_p
+        if tools:
+            body["tools"] = tool_specs_openai(tools)
+        url, headers = f"{self.base_url}/chat/completions", {"authorization": f"Bearer {self.api_key}"}
+        if not self.stream:
+            resp = _post_json(url, headers, body, timeout=self.request_timeout)
+            choice = resp["choices"][0]
+            msg = choice["message"]
+            return {"message": msg, "reasoning": msg.get("reasoning_content") or msg.get("reasoning") or "",
+                    "finish_reason": choice.get("finish_reason"), "usage": resp.get("usage", {})}
+        body.update(stream=True, stream_options={"include_usage": True})
+        with _open(url, headers, body, timeout=self.request_timeout) as r:
+            return read_sse(r, self.on_delta)
 
     def query(self, system, messages):
-        resp = _post_json(
-            f"{self.base_url}/chat/completions",
-            {"authorization": f"Bearer {self.api_key}"},
-            {"model": self.name, "max_tokens": self.max_tokens,
-             "messages": [{"role": "system", "content": system}, *messages]},
-            timeout=self.request_timeout,
-        )
-        u = resp.get("usage", {})
-        return resp["choices"][0]["message"]["content"] or "", _usage(u.get("prompt_tokens"), u.get("completion_tokens"))
+        out = self._complete([{"role": "system", "content": system}, *messages])
+        u = out["usage"]
+        return out["message"].get("content") or "", _usage(u.get("prompt_tokens"), u.get("completion_tokens"))
 
     def query_tools(self, system, messages, tools) -> Turn:
-        resp = _post_json(
-            f"{self.base_url}/chat/completions",
-            {"authorization": f"Bearer {self.api_key}"},
-            {"model": self.name, "max_tokens": self.max_tokens,
-             "messages": to_openai_messages(system, messages), "tools": tool_specs_openai(tools)},
-            timeout=self.request_timeout,
-        )
-        choice = resp["choices"][0]
-        text, calls = from_openai_message(choice["message"])
-        stop = {"tool_calls": "tool_use", "stop": "end_turn", "length": "max_tokens"}.get(choice.get("finish_reason"),
-                                                                                       choice.get("finish_reason") or "")
+        out = self._complete(to_openai_messages(system, messages), tools)
+        text, calls = from_openai_message(out["message"])
+        stop = {"tool_calls": "tool_use", "stop": "end_turn", "length": "max_tokens"}.get(out["finish_reason"],
+                                                                                       out["finish_reason"] or "")
         if calls:
             stop = "tool_use"
-        u = resp.get("usage", {})
+        u = out["usage"]
         return Turn(text, calls, stop, _usage(u.get("prompt_tokens"), u.get("completion_tokens")),
-                    assistant_content(text, calls))
+                    assistant_content(text, calls), reasoning=out["reasoning"])
 
 
 class ScriptedModel:
@@ -332,17 +404,37 @@ class NullModel:
         return Turn(text, [], "end_turn", _usage(), assistant_content(text, []))
 
 
-def get_model(provider: str, model: str | None, cache: bool = True):
+NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
+NVIDIA_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+
+
+def get_model(provider: str, model: str | None, cache: bool = True, *, thinking: bool = True,
+              reasoning_budget: int = 16384, temperature: float | None = None, top_p: float | None = None,
+              on_delta=None):
     if provider == "anthropic":
         return AnthropicModel(model or "claude-sonnet-5-5", cache=cache)
+    sampling = {"temperature": temperature, "top_p": top_p, "on_delta": on_delta}
     if provider == "openai":
-        return OpenAICompatModel(model or "gpt-4.1-mini")
+        return OpenAICompatModel(model or "gpt-4.1-mini", **sampling)
     if provider == "ollama":
         # Local model through Ollama's OpenAI-compatible endpoint: free, offline, no key.
         # Local inference on a laptop is slow, so each request may take up to 10 minutes.
         return OpenAICompatModel(
             model or os.environ.get("OLLAMA_MODEL", "qwen2.5-coder:7b"),
             base_url=os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
-            api_key="ollama", request_timeout=600,
+            api_key="ollama", request_timeout=600, **sampling,
         )
-    raise ValueError(f"unknown provider {provider!r} (use anthropic, openai or ollama)")
+    if provider == "nvidia":
+        # NVIDIA API catalog (build.nvidia.com), OpenAI-compatible; Nemotron reasons before answering.
+        key = os.environ.get("NVIDIA_API_KEY")
+        if not key:
+            raise ValueError("set NVIDIA_API_KEY (e.g. in .env) to use --provider nvidia")
+        return OpenAICompatModel(
+            model or os.environ.get("NVIDIA_MODEL", NVIDIA_MODEL),
+            base_url=os.environ.get("NVIDIA_BASE_URL", NVIDIA_BASE_URL), api_key=key,
+            max_tokens=16384, request_timeout=600, stream=True,
+            temperature=1.0 if temperature is None else temperature, top_p=0.95 if top_p is None else top_p,
+            extra_body={"chat_template_kwargs": {"enable_thinking": thinking}, "reasoning_budget": reasoning_budget},
+            on_delta=on_delta,
+        )
+    raise ValueError(f"unknown provider {provider!r} (use anthropic, openai, ollama or nvidia)")

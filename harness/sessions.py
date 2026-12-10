@@ -168,6 +168,8 @@ def main(argv=None) -> int:
             print(f"[resume] by {r.get('by')}  model {r.get('model')}" + (f"  message: {r['message']}" if r.get("message") else ""))
         elif r["type"] == "drop_last":
             print(f"[drop_last] {r.get('reason', '')}")
+        elif r["type"] == "reasoning":
+            print(f"[reasoning step {r['step']}] {r['text'][:300]}")
         elif r["type"] == "compact":
             print(f"[compact] step {r.get('step')}: {r['removed_messages']} messages -> {r['method']} summary "
                   f"({r['summary_chars']} chars); prompt ~{r.get('projected_before')} tokens > limit {r.get('limit')}")
