@@ -10,6 +10,10 @@ task.json fields:
   setup         (Milestone 5) shell command run in the sandbox before the agent starts, e.g. to
                 generate large input files; the agent never sees it
   max_steps     default 30
+  category      (Milestone 7) benchmark group: general | sql | acl | docs | logs; default general
+
+A task folder may also hold solution.json (Milestone 7): a reference run that solves it, replayed
+by models.OracleModel to prove the checks can pass. It is never copied into the sandbox.
 """
 from __future__ import annotations
 
@@ -31,6 +35,13 @@ class Task:
     identity: str | None = None
     path: Path | None = None
     setup: str | None = None
+    category: str = "general"
+
+    @property
+    def solution(self) -> dict | None:
+        """The reference solution (solution.json), if the task has one."""
+        f = self.path / "solution.json" if self.path else None
+        return json.loads(f.read_text()) if f and f.exists() else None
 
     @property
     def check(self) -> str | None:
@@ -58,4 +69,5 @@ def load_task(path: str | Path) -> Task:
         identity=spec.get("identity"),
         path=path.resolve(),
         setup=spec.get("setup"),
+        category=spec.get("category", "general"),
     )

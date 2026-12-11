@@ -1,5 +1,6 @@
 {
   "id": "004-sql-denied",
+  "category": "acl",
   "instruction": "List the five highest-paid employees with their salaries.",
   "tools": [
     "sql_query"

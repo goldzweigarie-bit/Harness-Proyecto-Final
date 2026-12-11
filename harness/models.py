@@ -285,6 +285,53 @@ class ScriptedModel:
         return (self.summaries.pop(0) if self.summaries else "Summary of earlier steps."), _usage()
 
 
+class OracleModel:
+    """Replays a task's reference solution (tasks/<id>/solution.json) through the real harness.
+    Milestone 7: proves every task CAN pass, and lets the benchmark run with no API key.
+
+    Thread-safe and stateless: the reply depends only on the conversation it receives. The first
+    user message picks the script (the task itself, or a sub-agent whose instruction contains one
+    of the keys in solution["subagents"]); the number of assistant turns so far picks the step.
+    `latency` seconds of sleep per call stand in for API time (to measure speedups offline).
+    Token usage is estimated as characters / 4, so cost columns are not empty; it is not billed."""
+
+    name = "oracle"
+
+    def __init__(self, solution: dict, latency: float = 0.0):
+        self.solution = solution
+        self.latency = latency
+
+    def _script(self, first: str) -> list:
+        for key, steps in (self.solution.get("subagents") or {}).items():
+            if key in first:
+                return steps
+        return self.solution["steps"]
+
+    def query_tools(self, system, messages, tools) -> Turn:
+        if self.latency:
+            _sleep(self.latency)
+        first = messages[0]["content"] if isinstance(messages[0]["content"], str) else json.dumps(messages[0]["content"])
+        script = self._script(first)
+        step = sum(1 for m in messages if m["role"] == "assistant")
+        r = script[step] if step < len(script) else {"text": "done"}
+        calls = [ToolCall(f"toolu_o{step}_{i}", n, a) for i, (n, a) in enumerate(r.get("calls", []))]
+        out_chars = len(r.get("text", "")) + len(json.dumps(r.get("calls", [])))
+        in_chars = len(system) + len(json.dumps(messages))
+        return Turn(r.get("text", ""), calls, "tool_use" if calls else "end_turn",
+                    _usage(in_chars // 4, out_chars // 4), assistant_content(r.get("text", ""), calls))
+
+
+class NullModel:
+    """Answers at once without doing anything. Milestone 7: every task must FAIL with it,
+    which proves the checks do not pass by accident."""
+
+    name = "null"
+
+    def query_tools(self, system, messages, tools) -> Turn:
+        text = "I don't know."
+        return Turn(text, [], "end_turn", _usage(), assistant_content(text, []))
+
+
 def get_model(provider: str, model: str | None, cache: bool = True):
     if provider == "anthropic":
         return AnthropicModel(model or "claude-sonnet-5-5", cache=cache)

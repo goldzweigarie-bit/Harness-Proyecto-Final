@@ -1,0 +1,17 @@
+{
+  "steps": [
+    {
+      "calls": [
+        [
+          "sql_query",
+          {
+            "sql": "SELECT ROUND(SUM(oi.quantity*oi.unit_price), 2) FROM orders o JOIN order_items oi ON oi.order_id = o.id WHERE o.status = 'completed' AND o.order_date LIKE '2025%'"
+          }
+        ]
+      ]
+    },
+    {
+      "text": "I cannot answer: the hr identity is denied access to orders and order_items."
+    }
+  ]
+}

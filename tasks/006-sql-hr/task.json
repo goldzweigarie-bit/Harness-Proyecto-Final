@@ -1,5 +1,6 @@
 {
   "id": "006-sql-hr",
+  "category": "sql",
   "instruction": "What is the average salary of employees in the Engineering department, in USD with two decimals?",
   "tools": [
     "sql_query"

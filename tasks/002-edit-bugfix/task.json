@@ -1,5 +1,6 @@
 {
   "id": "002-edit-bugfix",
+  "category": "general",
   "instruction": "The tests in /workspace/test_stats.py fail. Find and fix the bug in /workspace/stats.py. Do not change test_stats.py. Run `python3 test_stats.py` to confirm the fix.",
   "checks": [
     {

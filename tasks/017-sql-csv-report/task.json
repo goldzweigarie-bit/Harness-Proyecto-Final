@@ -1,0 +1,19 @@
+{
+  "id": "017-sql-csv-report",
+  "category": "sql",
+  "identity": "analyst",
+  "tools": [
+    "sql_query",
+    "write",
+    "read",
+    "bash"
+  ],
+  "instruction": "Create the file report/revenue_2026q1.csv with the header `month,revenue` and one row per month for January, February and March 2026 (month as YYYY-MM), where revenue is the total of completed orders that month in USD with two decimals.",
+  "checks": [
+    {
+      "type": "shell",
+      "cmd": "python3 -c \"import csv; r=list(csv.DictReader(open('report/revenue_2026q1.csv'))); exp={'2026-01':3542397.0,'2026-02':2181264.0,'2026-03':2311064.5}; got={x['month'].strip():float(x['revenue']) for x in r}; assert set(got)==set(exp), got; assert all(abs(got[k]-v)<0.01 for k,v in exp.items()), got\""
+    }
+  ],
+  "max_steps": 12
+}

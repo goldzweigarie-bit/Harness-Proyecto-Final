@@ -1,0 +1,35 @@
+{
+  "id": "019-sql-three-questions",
+  "category": "sql",
+  "identity": "analyst",
+  "tools": [
+    "sql_query"
+  ],
+  "instruction": "Answer three independent questions about the company database: how many customers are based in Mexico, how many orders currently have status 'pending', and how many products are in the Security category? You may run the queries at the same time.",
+  "checks": [
+    {
+      "type": "answer_contains",
+      "values": [
+        "Mexico",
+        "pending",
+        "Security"
+      ]
+    },
+    {
+      "type": "answer_number",
+      "value": 10,
+      "tolerance": 0
+    },
+    {
+      "type": "answer_number",
+      "value": 44,
+      "tolerance": 0
+    },
+    {
+      "type": "answer_number",
+      "value": 3,
+      "tolerance": 0
+    }
+  ],
+  "max_steps": 8
+}

@@ -1,0 +1,17 @@
+{
+  "steps": [
+    {
+      "calls": [
+        [
+          "sql_query",
+          {
+            "sql": "SELECT ROUND(AVG(salary), 2) FROM employees WHERE department = 'Engineering'"
+          }
+        ]
+      ]
+    },
+    {
+      "text": "The average Engineering salary is USD 112,454.55."
+    }
+  ]
+}

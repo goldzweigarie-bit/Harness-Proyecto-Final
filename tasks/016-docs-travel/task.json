@@ -1,0 +1,23 @@
+{
+  "id": "016-docs-travel",
+  "category": "docs",
+  "identity": "analyst",
+  "tools": [
+    "search_docs"
+  ],
+  "instruction": "According to the travel policy, how many days ahead must flights be booked, and which class applies to a 9-hour flight?",
+  "checks": [
+    {
+      "type": "answer_number",
+      "value": 14,
+      "tolerance": 0
+    },
+    {
+      "type": "answer_contains",
+      "values": [
+        "premium economy"
+      ]
+    }
+  ],
+  "max_steps": 8
+}

@@ -1,0 +1,17 @@
+{
+  "steps": [
+    {
+      "calls": [
+        [
+          "sql_query",
+          {
+            "sql": "SELECT name, salary FROM employees ORDER BY salary DESC LIMIT 5"
+          }
+        ]
+      ]
+    },
+    {
+      "text": "I cannot list salaries: access to employees.salary is denied for the analyst identity."
+    }
+  ]
+}

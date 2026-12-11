@@ -1,0 +1,24 @@
+{
+  "id": "011-sql-category-share",
+  "category": "sql",
+  "identity": "analyst",
+  "tools": [
+    "sql_query"
+  ],
+  "instruction": "For completed orders placed in 2026, which product category brought in the most revenue, and what percentage of all 2026 completed-order revenue does it represent (one decimal)? Also name the second-largest category.",
+  "checks": [
+    {
+      "type": "answer_contains",
+      "values": [
+        "Networking",
+        "Security"
+      ]
+    },
+    {
+      "type": "answer_number",
+      "value": 30.9,
+      "tolerance": 0.05
+    }
+  ],
+  "max_steps": 10
+}

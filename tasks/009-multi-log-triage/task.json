@@ -1,5 +1,6 @@
 {
   "id": "009-multi-log-triage",
+  "category": "logs",
   "instruction": "Yesterday (2026-12-07) three services logged errors: logs/gateway.log, logs/auth.log and logs/payments.log (one file per service, about 1.4 MB each). Investigate the three files IN PARALLEL with the delegate tool, one sub-agent per file. For each service report its most frequent error code and how many times that code occurs. Then combine the results: the total number of ERROR lines across the three files, which service logged the most ERROR lines, and the minute (HH:MM, UTC) in which that service's most frequent error code peaked. Write the findings and one suggested next step to triage.md, and give the same findings in your answer. Do not modify the logs.",
   "tools": ["read", "write", "edit", "bash", "delegate"],
   "setup": "python3 .gen_logs.py && rm .gen_logs.py",

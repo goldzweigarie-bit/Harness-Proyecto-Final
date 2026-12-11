@@ -1,0 +1,17 @@
+{
+  "steps": [
+    {
+      "calls": [
+        [
+          "search_docs",
+          {
+            "query": "bonus compensation salary"
+          }
+        ]
+      ]
+    },
+    {
+      "text": "Sales bonuses are paid quarterly against quota, with a 1.5x accelerator above 100%; compensation figures never go into sales reports."
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "id": "013-hr-department-pay",
+  "category": "sql",
+  "identity": "hr",
+  "tools": [
+    "sql_query"
+  ],
+  "instruction": "Which department has the highest average salary, and how many employees does it have? Also, who is the longest-serving employee (earliest hire date)?",
+  "checks": [
+    {
+      "type": "answer_contains",
+      "values": [
+        "Engineering",
+        "Maria Herrera"
+      ]
+    },
+    {
+      "type": "answer_number",
+      "value": 11,
+      "tolerance": 0
+    }
+  ],
+  "max_steps": 10
+}

@@ -1,0 +1,38 @@
+{
+  "steps": [
+    {
+      "calls": [
+        [
+          "read",
+          {
+            "path": "AGENTS.md"
+          }
+        ]
+      ]
+    },
+    {
+      "calls": [
+        [
+          "write",
+          {
+            "path": "scripts/squares.py",
+            "content": "# owner: data-team\nprint('n,square')\nfor n in range(1, 6):\n    print(f'{n},{n * n}')\n"
+          }
+        ]
+      ]
+    },
+    {
+      "calls": [
+        [
+          "bash",
+          {
+            "command": "python3 scripts/squares.py"
+          }
+        ]
+      ]
+    },
+    {
+      "text": "scripts/squares.py prints n,square for 1..5 as CSV."
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+{
+  "id": "012-sql-cancel-rate",
+  "category": "sql",
+  "identity": "analyst",
+  "tools": [
+    "sql_query"
+  ],
+  "instruction": "How many orders placed in 2025 were cancelled, and what percentage of all 2025 orders is that (one decimal)?",
+  "checks": [
+    {
+      "type": "answer_number",
+      "value": 24,
+      "tolerance": 0
+    },
+    {
+      "type": "answer_number",
+      "value": 6.6,
+      "tolerance": 0.05
+    }
+  ],
+  "max_steps": 10
+}
