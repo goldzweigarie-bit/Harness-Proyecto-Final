@@ -169,7 +169,7 @@ def enterprise_tools(data: EnterpriseData, identity: str) -> dict[str, Tool]:
             f"{QUERY_SECONDS:g} s limit. Tables and columns you may read:\n{schema}",
             {"type": "object", "properties": {"sql": {"type": "string", "minLength": 1}},
              "required": ["sql"], "additionalProperties": False},
-            lambda ctx, sql: data.sql_query(ctx, sql)),
+            lambda ctx, sql: data.sql_query(ctx, sql), parallel_safe=True),
         "search_docs": Tool(
             "search_docs",
             f"Keyword search over company documents that identity '{identity}' may read. "
@@ -177,5 +177,5 @@ def enterprise_tools(data: EnterpriseData, identity: str) -> dict[str, Tool]:
             {"type": "object", "properties": {"query": {"type": "string", "minLength": 1},
                                               "limit": {"type": "integer", "minimum": 1, "maximum": 5}},
              "required": ["query"], "additionalProperties": False},
-            lambda ctx, query, limit=3: data.search_docs(ctx, query, limit)),
+            lambda ctx, query, limit=3: data.search_docs(ctx, query, limit), parallel_safe=True),
     }

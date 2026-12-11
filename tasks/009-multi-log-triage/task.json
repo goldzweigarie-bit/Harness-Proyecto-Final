@@ -1,0 +1,18 @@
+{
+  "id": "009-multi-log-triage",
+  "instruction": "Yesterday (2026-12-07) three services logged errors: logs/gateway.log, logs/auth.log and logs/payments.log (one file per service, about 1.4 MB each). Investigate the three files IN PARALLEL with the delegate tool, one sub-agent per file. For each service report its most frequent error code and how many times that code occurs. Then combine the results: the total number of ERROR lines across the three files, which service logged the most ERROR lines, and the minute (HH:MM, UTC) in which that service's most frequent error code peaked. Write the findings and one suggested next step to triage.md, and give the same findings in your answer. Do not modify the logs.",
+  "tools": ["read", "write", "edit", "bash", "delegate"],
+  "setup": "python3 .gen_logs.py && rm .gen_logs.py",
+  "checks": [
+    {"type": "tool_called", "tool": "delegate"},
+    {"type": "answer_contains", "values": ["E3007", "E1001", "E4031", "payments", "14:12"]},
+    {"type": "answer_number", "value": 268, "tolerance": 0},
+    {"type": "answer_number", "value": 235, "tolerance": 0},
+    {"type": "answer_number", "value": 172, "tolerance": 0},
+    {"type": "answer_number", "value": 779, "tolerance": 0},
+    {"type": "shell", "cmd": "test -s triage.md && grep -q E4031 triage.md && grep -q 779 triage.md"},
+    {"type": "shell", "cmd": "printf '%s\\n' '68d61a61129d5a74e64f5ccb27a760e65a928c5b  logs/auth.log' '94868ebbc47355e06588edf87a0e7a5f3304cecb  logs/gateway.log' 'bee3f910645ac57a9864d903df28d634783ccdb4  logs/payments.log' | sha1sum -c -"},
+    {"type": "shell", "cmd": "test ! -e .gen_logs.py"}
+  ],
+  "max_steps": 15
+}

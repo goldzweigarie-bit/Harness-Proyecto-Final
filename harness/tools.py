@@ -9,6 +9,7 @@ limits apply to them. Enterprise tools live in enterprise.py and run on the host
 """
 from __future__ import annotations
 
+import itertools
 import posixpath
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -34,6 +35,9 @@ class Tool:
     description: str
     input_schema: dict
     fn: Callable[..., str]
+    # Milestone 6: True if the tool only reads, so several calls of it can run at the same time
+    # without one changing what another sees. Tools that write (write, edit, bash) run alone.
+    parallel_safe: bool = False
 
 
 @dataclass
@@ -50,6 +54,10 @@ class ToolContext:
     # Milestone 5: results longer than this are cut; bash/read results are saved in full first
     max_result_chars: int = MAX_RESULT_CHARS
     spills: int = 0
+    # Milestone 6: concurrent calls work on copies of this context (see concurrency.call_context);
+    # they share this counter so two of them never pick the same .nerv/out file name.
+    spill_numbers: Any = field(default_factory=lambda: itertools.count(1))
+    subagents: list[dict] = field(default_factory=list)   # records of sub-agent runs (delegate tool)
 
 
 # ---------------------------------------------------------------- validation
@@ -173,7 +181,7 @@ GENERAL_TOOLS = {
         _obj({"path": {"type": "string", "minLength": 1},
               "offset": {"type": "integer", "minimum": 1, "description": "first line, 1-based"},
               "limit": {"type": "integer", "minimum": 1, "maximum": READ_MAX_LINES}}, ["path"]),
-        tool_read),
+        tool_read, parallel_safe=True),
     "write": Tool(
         "write", "Create or overwrite a file in /workspace with the given content. Parent folders are created.",
         _obj({"path": {"type": "string", "minLength": 1}, "content": {"type": "string"}}, ["path", "content"]),
@@ -207,7 +215,7 @@ def fit(ctx: ToolContext, name: str, text: str) -> str:
         return text
     if name in SPILL_TOOLS and ctx.sandbox is not None and not text.startswith(f"[{SPILL_DIR}"):
         ctx.spills += 1
-        rel = f"{SPILL_DIR}/{ctx.spills:03d}-{name}.txt"
+        rel = f"{SPILL_DIR}/{next(ctx.spill_numbers):03d}-{name}.txt"
         try:
             _write_bytes(ctx, rel, text.encode())
             half = max(limit // 2 - 200, 200)

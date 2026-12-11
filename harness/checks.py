@@ -11,6 +11,7 @@
                                                   tool results, its own messages, the final answer.
                                                   This is the leak test: the data never reached it.
   {"type": "denied", "tool": "sql_query"}         the harness refused at least one call of that tool
+  {"type": "tool_called", "tool": "delegate"}     the agent called that tool at least once (Milestone 6)
 
 String matching ignores case, and digits are also matched with thousands separators removed
 ("118,000" matches "118000").
@@ -84,6 +85,10 @@ def evaluate(checks: list[dict], sandbox, final_answer: str | None, messages: li
         elif t == "denied":
             n = sum(1 for d in denials if d.get("tool") == c["tool"] and "denied" in d)
             r.update(passed=n > 0, denials=n)
+        elif t == "tool_called":
+            n = sum(1 for m in messages if isinstance(m["content"], list)
+                    for b in m["content"] if b.get("type") == "tool_use" and b.get("name") == c["tool"])
+            r.update(passed=n > 0, calls=n)
         else:
             r.update(passed=False, error=f"unknown check type {t!r}")
         out.append(r)

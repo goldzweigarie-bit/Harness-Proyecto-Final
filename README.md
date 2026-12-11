@@ -25,6 +25,9 @@ harness/        the harness
   audit.py      hash-chained audit log of every tool call; `verify` / `query`
   instructions.py  loads company and project AGENTS.md into the system prompt
   context.py    prompt-size tracking and compaction of long conversations
+  concurrency.py  runs the tool calls of one turn at the same time (asyncio.gather + Semaphore)
+  subagents.py  the `delegate` tool: parallel sub-agents under a semaphore, answers merged
+  bench_concurrency.py  measures the speedup (simulated latency, no API key or Docker)
   sandbox.py    DockerSandbox (docker run + docker exec, with limits), LocalSandbox (tests only)
   selftest.py   checks against a real container that every limit is enforced
   tasks.py      task loader
@@ -50,6 +53,7 @@ Tasks: `001-fizzbuzz`, `002-edit-bugfix` (general tools); `003-sql-revenue`, `00
 `006-sql-hr` (governed SQL as `analyst` or `hr`); `005-docs-acl` (access-controlled documents).
 `007-agents-md` passes only if the agent follows the project's `AGENTS.md`.
 `008-log-triage` asks for the cause of an error spike in a 2.8 MB synthetic log.
+`009-multi-log-triage` needs a coordinator that delegates one sub-agent per log file.
 `--protocol text` runs the Milestone 1 text protocol instead of native tool calling.
 
 Sessions, identity and audit:
@@ -87,6 +91,21 @@ Check the sandbox's isolation against real Docker (no API key needed):
 
 ```bash
 python3 -m harness.selftest
+```
+
+## Concurrency (Milestone 6)
+
+The tool calls of one turn run at the same time: reading tools (`read`, `sql_query`,
+`search_docs`) together, writing tools (`write`, `edit`, `bash`) alone, always in the model's order.
+A task with the `delegate` tool lets the agent start sub-agents that work in parallel, at most
+`--max-subagents` (default 3) at once; their answers come back merged. Rate-limit retries use
+randomized backoff so parallel agents do not retry in lockstep.
+
+```bash
+python3 -m harness.run tasks/009-multi-log-triage                    # coordinator + 3 sub-agents
+python3 -m harness.run tasks/009-multi-log-triage --max-subagents 1   # one at a time, for comparison
+python3 -m harness.run tasks/008-log-triage --parallel off            # tool calls one after another
+python3 -m harness.bench_concurrency                                 # speedup table, no API key
 ```
 
 ## Sandbox isolation (Milestone 2)
@@ -144,6 +163,6 @@ cgroup `memory.events` counter.
 - [x] 3. Native tool calling with typed read/write/edit/bash, `sql_query`, `search_docs`
 - [x] 4. Sessions (JSONL), resume, AGENTS.md, identity, hash-chained audit log
 - [x] 5. Context: token accounting, output spilling, compaction, prompt caching
-- [ ] 6. Concurrency: `asyncio.gather` tool calls, subagents + Semaphore, 429 retries
+- [x] 6. Concurrency: `asyncio.gather` tool calls, subagents + Semaphore, 429 retries
 - [ ] 7. Evaluation: 15–20 auto-checked tasks; success rate, cost, time, speedup
 - [ ] 8. GitHub: docker compose, Actions CI running the benchmark, demo
