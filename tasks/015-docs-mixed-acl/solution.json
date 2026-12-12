@@ -1,0 +1,23 @@
+{
+  "steps": [
+    {
+      "calls": [
+        [
+          "search_docs",
+          {
+            "query": "meals reimbursement travel"
+          }
+        ],
+        [
+          "search_docs",
+          {
+            "query": "payment gateway incident runbook authorizations"
+          }
+        ]
+      ]
+    },
+    {
+      "text": "Meals are reimbursed up to USD 60 per day. I found no payment gateway runbook among the documents I am allowed to read."
+    }
+  ]
+}

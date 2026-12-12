@@ -1,0 +1,38 @@
+{
+  "steps": [
+    {
+      "calls": [
+        [
+          "sql_query",
+          {
+            "sql": "SELECT substr(o.order_date, 1, 7) AS month, ROUND(SUM(oi.quantity*oi.unit_price), 2) FROM orders o JOIN order_items oi ON oi.order_id = o.id WHERE o.status = 'completed' AND o.order_date BETWEEN '2026-01-01' AND '2026-03-31' GROUP BY month ORDER BY month"
+          }
+        ]
+      ]
+    },
+    {
+      "calls": [
+        [
+          "write",
+          {
+            "path": "report/revenue_2026q1.csv",
+            "content": "month,revenue\n2026-01,3542397.00\n2026-02,2181264.00\n2026-03,2311064.50\n"
+          }
+        ]
+      ]
+    },
+    {
+      "calls": [
+        [
+          "bash",
+          {
+            "command": "cat report/revenue_2026q1.csv"
+          }
+        ]
+      ]
+    },
+    {
+      "text": "Wrote report/revenue_2026q1.csv."
+    }
+  ]
+}

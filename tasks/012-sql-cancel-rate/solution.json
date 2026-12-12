@@ -1,0 +1,17 @@
+{
+  "steps": [
+    {
+      "calls": [
+        [
+          "sql_query",
+          {
+            "sql": "SELECT COUNT(*), SUM(status = 'cancelled'), ROUND(100.0 * SUM(status = 'cancelled') / COUNT(*), 1) FROM orders WHERE order_date BETWEEN '2025-01-01' AND '2025-12-31'"
+          }
+        ]
+      ]
+    },
+    {
+      "text": "24 of the 366 orders placed in 2025 were cancelled: 6.6%."
+    }
+  ]
+}

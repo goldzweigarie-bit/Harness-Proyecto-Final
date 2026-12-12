@@ -1,0 +1,40 @@
+{
+  "steps": [
+    {
+      "calls": [
+        [
+          "bash",
+          {
+            "command": "grep -o 'code=E[0-9]*' logs/app.log | sort | uniq -c | sort -rn | head -3"
+          }
+        ],
+        [
+          "bash",
+          {
+            "command": "grep 'code=E4031' logs/app.log | grep -o 'service=[a-z-]*' | sort | uniq -c"
+          }
+        ],
+        [
+          "bash",
+          {
+            "command": "grep 'code=E4031' logs/app.log | cut -c12-16 | sort | uniq -c | sort -rn | head -2"
+          }
+        ]
+      ]
+    },
+    {
+      "calls": [
+        [
+          "write",
+          {
+            "path": "triage.md",
+            "content": "# Triage 2026-12-07\n\nMost frequent error: E4031 (upstream provider timeout), 395 times.\nMostly from payments (328); peak at 14:12 UTC (50 errors).\n\nNext step: check the payment provider's status and timeouts for 14:05-14:24.\n"
+          }
+        ]
+      ]
+    },
+    {
+      "text": "E4031 occurred 395 times, mostly from payments, peaking at 14:12 UTC."
+    }
+  ]
+}

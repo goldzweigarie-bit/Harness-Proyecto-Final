@@ -1,0 +1,17 @@
+{
+  "steps": [
+    {
+      "calls": [
+        [
+          "search_docs",
+          {
+            "query": "flights book days class"
+          }
+        ]
+      ]
+    },
+    {
+      "text": "Flights must be booked at least 14 days ahead; a 9-hour flight is above 6 hours, so premium economy applies."
+    }
+  ]
+}

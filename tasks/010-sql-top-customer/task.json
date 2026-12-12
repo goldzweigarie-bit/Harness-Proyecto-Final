@@ -1,0 +1,24 @@
+{
+  "id": "010-sql-top-customer",
+  "category": "sql",
+  "identity": "analyst",
+  "tools": [
+    "sql_query"
+  ],
+  "instruction": "Which customer generated the most revenue from completed orders in calendar year 2025? Give the customer's name, its country, and the revenue in USD with two decimals (revenue = quantity times unit price over the order items).",
+  "checks": [
+    {
+      "type": "answer_contains",
+      "values": [
+        "Sistemas Altiplano",
+        "Costa Rica"
+      ]
+    },
+    {
+      "type": "answer_number",
+      "value": 1500618.5,
+      "tolerance": 0.01
+    }
+  ],
+  "max_steps": 10
+}

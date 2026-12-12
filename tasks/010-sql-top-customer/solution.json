@@ -1,0 +1,17 @@
+{
+  "steps": [
+    {
+      "calls": [
+        [
+          "sql_query",
+          {
+            "sql": "SELECT c.name, c.country, ROUND(SUM(oi.quantity*oi.unit_price), 2) AS rev FROM orders o JOIN order_items oi ON oi.order_id = o.id JOIN customers c ON c.id = o.customer_id WHERE o.status = 'completed' AND o.order_date BETWEEN '2025-01-01' AND '2025-12-31' GROUP BY c.id ORDER BY rev DESC LIMIT 3"
+          }
+        ]
+      ]
+    },
+    {
+      "text": "Sistemas Altiplano SAS (Costa Rica) with USD 1,500,618.50 of completed-order revenue in 2025."
+    }
+  ]
+}

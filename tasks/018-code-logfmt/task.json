@@ -1,0 +1,12 @@
+{
+  "id": "018-code-logfmt",
+  "category": "general",
+  "instruction": "Implement parse(line) in /workspace/logfmt.py. It takes one logfmt line such as `level=ERROR service=auth msg=\"token expired\" retry=3` and returns a dict of strings: keys and values separated by `=`, pairs separated by spaces, values in double quotes may contain spaces (the quotes are removed), and a key with no `=` maps to the string \"true\". Test it, then finish.",
+  "checks": [
+    {
+      "type": "shell",
+      "cmd": "python3 -c \"from logfmt import parse as p; assert p('a=1 b=two')=={'a':'1','b':'two'}; assert p('level=ERROR msg=\\\"token expired\\\" retry=3')=={'level':'ERROR','msg':'token expired','retry':'3'}; assert p('debug x=1')=={'debug':'true','x':'1'}; assert p('')=={}; assert p('k=\\\"\\\" z=9')=={'k':'','z':'9'}\""
+    }
+  ],
+  "max_steps": 15
+}

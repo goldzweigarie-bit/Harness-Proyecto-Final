@@ -1,0 +1,23 @@
+{
+  "steps": [
+    {
+      "calls": [
+        [
+          "sql_query",
+          {
+            "sql": "SELECT department, COUNT(*), ROUND(AVG(salary), 2) AS a FROM employees GROUP BY department ORDER BY a DESC"
+          }
+        ],
+        [
+          "sql_query",
+          {
+            "sql": "SELECT name, hire_date FROM employees ORDER BY hire_date LIMIT 1"
+          }
+        ]
+      ]
+    },
+    {
+      "text": "Engineering has the highest average salary (USD 112,454.55) with 11 employees. The longest-serving employee is Maria Herrera, hired 2015-03-22."
+    }
+  ]
+}

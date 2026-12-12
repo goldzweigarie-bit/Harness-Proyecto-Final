@@ -1,5 +1,6 @@
 {
   "id": "008-log-triage",
+  "category": "logs",
   "instruction": "An alert fired yesterday (2026-12-07) for a spike in application errors. The log is logs/app.log. Find which error code occurred most often that day, how many times it occurred in total, which service emitted it most, and the minute (HH:MM, UTC) in which it peaked. Write your findings and one suggested next step to triage.md, and give the same findings in your answer. Do not modify the log.",
   "setup": "python3 .gen_logs.py && rm .gen_logs.py",
   "checks": [

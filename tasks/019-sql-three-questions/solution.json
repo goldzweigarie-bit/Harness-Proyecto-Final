@@ -1,0 +1,29 @@
+{
+  "steps": [
+    {
+      "calls": [
+        [
+          "sql_query",
+          {
+            "sql": "SELECT COUNT(*) FROM customers WHERE country = 'Mexico'"
+          }
+        ],
+        [
+          "sql_query",
+          {
+            "sql": "SELECT COUNT(*) FROM orders WHERE status = 'pending'"
+          }
+        ],
+        [
+          "sql_query",
+          {
+            "sql": "SELECT COUNT(*) FROM products WHERE category = 'Security'"
+          }
+        ]
+      ]
+    },
+    {
+      "text": "Mexico: 10 customers. Orders with status pending: 44. Security category: 3 products."
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 {
   "id": "003-sql-revenue",
+  "category": "sql",
   "instruction": "What was the total revenue from completed orders in the third quarter of 2025 (July 1 to September 30)? Revenue is quantity times unit price over all items of those orders. Give the amount in USD with two decimals.",
   "tools": [
     "sql_query"

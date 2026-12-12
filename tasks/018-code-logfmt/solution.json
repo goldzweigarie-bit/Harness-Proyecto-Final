@@ -1,0 +1,28 @@
+{
+  "steps": [
+    {
+      "calls": [
+        [
+          "write",
+          {
+            "path": "logfmt.py",
+            "content": "\"\"\"Parse logfmt lines.\"\"\"\nimport shlex\n\n\ndef parse(line: str) -> dict:\n    out = {}\n    for token in shlex.split(line):\n        key, sep, value = token.partition(\"=\")\n        out[key] = value if sep else \"true\"\n    return out\n"
+          }
+        ]
+      ]
+    },
+    {
+      "calls": [
+        [
+          "bash",
+          {
+            "command": "python3 -c \"from logfmt import parse; print(parse('level=ERROR msg=\\\"token expired\\\" retry=3 debug'))\""
+          }
+        ]
+      ]
+    },
+    {
+      "text": "parse() implemented with shlex: quoted values keep spaces, bare keys map to 'true'."
+    }
+  ]
+}

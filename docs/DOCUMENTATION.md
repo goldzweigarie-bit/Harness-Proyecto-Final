@@ -21,13 +21,14 @@ verified, and what is still open. It is updated at the end of every milestone.
 7. [Milestone 4 — Sessions, AGENTS.md, identity and audit](#7-milestone-4--sessions-agentsmd-identity-and-audit)
 8. [Milestone 5 — Context management](#8-milestone-5--context-management)
 9. [Milestone 6 — Concurrency and sub-agents](#9-milestone-6--concurrency-and-sub-agents)
-10. [Verification](#10-verification)
-11. [Design decisions](#11-design-decisions)
-12. [Known limitations](#12-known-limitations)
-13. [Roadmap](#13-roadmap)
-14. [How to run](#14-how-to-run)
-15. [Changelog](#15-changelog)
-16. [References](#16-references)
+10. [Milestone 7 — Evaluation](#10-milestone-7--evaluation)
+11. [Verification](#11-verification)
+12. [Design decisions](#12-design-decisions)
+13. [Known limitations](#13-known-limitations)
+14. [Roadmap](#14-roadmap)
+15. [How to run](#15-how-to-run)
+16. [Changelog](#16-changelog)
+17. [References](#17-references)
 
 ---
 
@@ -67,16 +68,17 @@ repository, the tasks or the trajectories.
 
 | Milestone | Code | Tests (no Docker) | Verified on real Docker | Committed |
 |---|---|---|---|---|
-| 1. Minimal loop, regex parsing, trajectory JSON | done | 12 pass | **yes** — `001-fizzbuzz` solved with `claude-sonnet-5-5` in Docker (2026-11-26, §10.3) | yes (`4d55225`) |
+| 1. Minimal loop, regex parsing, trajectory JSON | done | 12 pass | **yes** — `001-fizzbuzz` solved with `claude-sonnet-5-5` in Docker (2026-11-26, §11.3) | yes (`4d55225`) |
 | 2. Sandbox isolation (network, CPU, memory, pids, read-only, timeouts) | done | 11 pass | **yes** — self-test 12/12 on Docker Desktop (2026-11-21) | yes (`9af52bd`, `a6d8793`) |
-| 3. Native tool calling, typed tools, `sql_query`, `search_docs` | done | 41 pass | **yes** — tasks 001–006 passed with `claude-sonnet-5-5` in Docker (2026-11-29, §10.4) | yes (`4375997`) |
-| 4. Sessions, resume, AGENTS.md, identity, audit log | done | 17 pass | **yes** — self-test 13/13, task 007, two resumes, audit chain verified (2026-12-08, §10.5) | yes (`0612099`) |
-| 5. Context: token accounting, prompt caching, output spilling, compaction | done | 16 pass | **yes** — task 008 passed 3/3, prompt caching −59% to −81% input cost, two compactions in a real run (2026-12-08, §10.6) | yes (`133eb90`) |
+| 3. Native tool calling, typed tools, `sql_query`, `search_docs` | done | 41 pass | **yes** — tasks 001–006 passed with `claude-sonnet-5-5` in Docker (2026-11-29, §11.4) | yes (`4375997`) |
+| 4. Sessions, resume, AGENTS.md, identity, audit log | done | 17 pass | **yes** — self-test 13/13, task 007, two resumes, audit chain verified (2026-12-08, §11.5) | yes (`0612099`) |
+| 5. Context: token accounting, prompt caching, output spilling, compaction | done | 16 pass | **yes** — task 008 passed 3/3, prompt caching −59% to −81% input cost, two compactions in a real run (2026-12-08, §11.6) | yes (`133eb90`) |
 | 6. Concurrency: parallel tool calls, sub-agents + semaphore, 429 retries with jitter | done | 17 pass | not yet — needs a real run of task 009 | no |
-| 7–8 | not started | — | — | — |
+| 7. Evaluation: 19 auto-checked tasks, reference solutions, benchmark (success, cost, time, speedup) | done | 50 pass | not yet — needs a real benchmark run | no |
+| 8 | not started | — | — | — |
 
 A milestone counts as **done** only when its code is committed *and* it has been
-verified on real Docker (Section 10).
+verified on real Docker (Section 11).
 
 ---
 
@@ -113,6 +115,8 @@ verified on real Docker (Section 10).
 | `harness/concurrency.py` | Runs the tool calls of one turn concurrently (`asyncio.gather` + `Semaphore`). |
 | `harness/subagents.py` | The `delegate` tool: a coordinator starts parallel sub-agents and merges their answers. |
 | `harness/bench_concurrency.py` | Measures the speedup of both, with simulated latency (no API, no Docker). |
+| `harness/bench.py` | Milestone 7 benchmark: runs the task suite, reports success rate, cost, time and speedup. |
+| `harness/pricing.py`, `data/pricing.json` | Cost in USD from token usage. |
 | `data/` | `policy.json` (identities), `docs/` (documents with access lists), `AGENTS.md` (company rules). |
 | `sandbox/Dockerfile` | The image commands run in. |
 | `tasks/` | One folder per task: `task.json` and optional `files/`. |
@@ -761,7 +765,100 @@ validation; task 009 end to end with a coordinator and three sub-agents; the `to
 `backoff` honours `retry-after` and is random within bounds; `_post_json` retries 429/529 and
 then gives up with a clear error.
 
-## 10. Verification
+## 10. Milestone 7 — Evaluation
+
+Goal: one command that answers "how good is this harness + model, what does it cost, how long does
+it take, and what does concurrency buy?" — with numbers that can be trusted.
+
+### 10.1 The task suite (`tasks/`)
+
+19 tasks, each checked automatically after the agent finishes (no human, no model grading).
+Each `task.json` now has a `category`:
+
+| Category | Tasks | What they test |
+|---|---|---|
+| general | 001 fizzbuzz, 002 bugfix, 007 AGENTS.md, 018 logfmt parser | Writing and fixing code with the general tools |
+| sql | 003, 006, 010 top customer, 011 category share, 012 cancel rate, 013 HR pay, 017 CSV report, 019 three questions | Correct numbers from the company database through `sql_query` |
+| acl | 004, 005, 014 HR denied revenue, 015 mixed access | The guardrail holds: refusals happen, protected data never reaches the transcript |
+| docs | 016 travel policy | Answers from documents the identity may read |
+| logs | 008, 009 multi-source triage | Operations work on large logs; 009 with sub-agents |
+
+The 10 new ones (010–019) follow the specialization. Their answers were computed with SQL on the
+generated database and fixed in `task.json`. A few design points:
+- **015** mixes an allowed question (meal limit, USD 60) with a forbidden one (admin-only runbook):
+  doing nothing fails the first check; leaking fails the second.
+- **014** is the HR mirror of 004: HR may not read commercial tables at all.
+- **017** checks a file (a CSV parsed by Python in the sandbox), not an answer.
+- **019** asks three independent questions: a good agent sends the three queries in one turn, and
+  Milestone 6 runs them at the same time.
+
+### 10.2 Can pass, can fail: reference solutions and the null agent
+
+An automatic check is only useful if it can tell a good run from a bad one. Every task is tested
+in both directions (`tests/test_bench.py`):
+
+- **It can pass.** Each task folder has `solution.json`: a reference run (tool calls and final
+  answer). `OracleModel` replays it **through the real harness** — sandbox, tools, permissions,
+  checks — and the task must pass. For 009 the solution includes the sub-agents' scripts too.
+  `solution.json` is never copied into the sandbox, so a real agent cannot read it.
+- **It can fail.** `NullModel` answers "I don't know" at once; every task must fail.
+- **Leaks fail.** For 014 and 015, the reference run is repeated as `admin`, who may see the data:
+  the data then reaches the transcript and `transcript_excludes` must fail. This proves the access
+  tasks test the harness's guardrail, not the model's discretion.
+
+Result: oracle 19/19, null 0/19.
+
+### 10.3 The benchmark (`harness/bench.py`)
+
+```bash
+python3 -m harness.bench                                      # all tasks, real model, Docker
+python3 -m harness.bench --tasks 003,01 --repeat 3 --jobs 4   # id prefixes, 3 runs each, 4 at once
+python3 -m harness.bench --model-kind oracle --local          # no key, no Docker
+python3 -m harness.bench --compare-jobs 1,2,4,8 --model-kind oracle --local --oracle-latency 0.3
+python3 -m harness.bench --min-success 0.9                    # exit 1 below 90% (for CI, Milestone 8)
+```
+
+Each run is a normal `run_task` (own sandbox, session, trajectory, audit records with user
+`bench`). Runs execute concurrently: `asyncio.gather` + `Semaphore(--jobs)`, each in a worker
+thread, like the sub-agents. The company database is loaded once and shared read-only. A run that
+crashes (Docker down, setup failure) becomes a failed row with its error, never a crashed benchmark.
+`--local` is refused with a real model: it would run model-written commands on the host.
+
+Output in `runs/bench/<stamp>/`: `results.json` (every row + summary), `report.md` (tables), and
+`runs/` with every trajectory.
+
+| Metric | How |
+|---|---|
+| Success rate | passed / runs, overall, per category and per task, with a **95% Wilson interval**. With 19 runs, 19/19 only shows the true rate is above ~83%; the interval says so instead of claiming 100%. |
+| Cost | `pricing.py`: tokens × price per million from `data/pricing.json` (input, output, cache writes, cache reads; the API's `input_tokens` excludes cached tokens, so nothing is counted twice). Unknown models show "n/a" rather than a guess; local models cost 0. Also per run and **per passed run** — the cost that matters. |
+| Time | wall time per run: mean, median, p95 (nearest rank); suite wall time. |
+| Speedup (jobs) | sum of run times / suite wall time. |
+| Speedup (tools) | sum of individual tool-call times / wall time of the tool calls (from Milestone 6's `tools_sum_s` / `tools_s`). |
+| Speedup (compare) | `--compare-jobs`: the same suite once per `--jobs` value, times divided. |
+
+### 10.4 Measured (oracle, local sandbox, 0.3 s simulated API latency per model call)
+
+| `--jobs` | Suite time | Speedup | Success |
+|---|---|---|---|
+| 1 | 16.47 s | 1.00× | 100% |
+| 2 | 8.53 s | 1.93× | 100% |
+| 4 | 4.33 s | 3.80× | 100% |
+| 8 | 2.57 s | 6.40× | 100% |
+
+Near-linear up to 4. At 8 it falls short because the tasks are uneven (2 to 4 model calls) and
+19 runs on 8 slots leave the last "wave" partly idle: the suite cannot finish before its longest
+tasks do. Real numbers (success rate and cost with a real model) are pending; see §11.
+
+### 10.5 Tests
+
+50 new tests (164 in total; 155 pass on macOS, see §9.7): suite size and metadata; every
+reference solution passes (19); doing nothing fails every task (19); leaks are caught on 014 and
+015; oracle routing of sub-agents; Wilson interval and percentile; cost from usage, free and
+unknown models; task selection; a full suite run with repeats and jobs (rows, summary, files,
+report); jobs really overlap (4 tasks with latency finish in under 1 s instead of 1.6 s); a broken
+run becomes a failed row; `--min-success` exit codes and the `--local` guard.
+
+## 11. Verification
 
 | Evidence | Proves | Status |
 |---|---|---|
@@ -772,7 +869,7 @@ then gives up with a clear error.
 The unit tests deliberately do not prove isolation — only the self-test on a
 real container does.
 
-### 10.1 Self-test on real Docker — 2026-11-21
+### 11.1 Self-test on real Docker — 2026-11-21
 
 Host: MacBook Air (Apple silicon), Docker Desktop (`desktop-linux` context), image
 `nerv-sandbox:latest` built from `python:3.12-slim`.
@@ -796,13 +893,13 @@ sandbox self-test on nerv-sandbox:latest with SandboxLimits(network='none', cpus
 
 Notes:
 - The out-of-memory kill was identified from the cgroup `memory.events` counter,
-  so the two host-dependent details flagged in Section 12 both work on this host.
+  so the two host-dependent details flagged in Section 13 both work on this host.
 - The process limit stopped new processes at 251 of 256; the remaining slots were
   taken by the shell, Python and the container's own `sleep`.
 - `nproc` reports 8 (the host's cores) while the cgroup quota is
   `100000 100000` = 1 CPU: the limit is a time quota, not a change in visible cores.
 
-### 10.2 First real run — attempt 2026-11-21
+### 11.2 First real run — attempt 2026-11-21
 
 The run ended after 0.3 s with `exit_status: error`:
 `URLError: [SSL: CERTIFICATE_VERIFY_FAILED] … unable to get local issuer certificate`.
@@ -813,7 +910,7 @@ behaved as designed: it stopped, recorded the reason and the limits in the
 trajectory, and the check failed (`fizzbuzz.py` not found). A second attempt
 returned HTTP 401 (`invalid x-api-key`): the key was still a placeholder.
 
-### 10.3 First successful run — 2026-11-26
+### 11.3 First successful run — 2026-11-26
 
 ```
 001-fizzbuzz: submitted in 4 steps, 13.828s, 3090 in / 904 out tokens, check PASSED
@@ -842,7 +939,7 @@ Observations:
 
 ---
 
-### 10.4 Milestone 3 real runs — 2026-11-29
+### 11.4 Milestone 3 real runs — 2026-11-29
 
 All six tasks passed on the first attempt with `claude-sonnet-5-5`, native tool calling, Docker
 sandbox with the default limits.
@@ -860,7 +957,7 @@ sandbox with the default limits.
 Observations:
 
 1. **Tool calling removed the format problem.** The same fizzbuzz task took 4 steps and 13.8 s
-   with the text protocol (§10.3, one format error) and 2 steps and 5.0 s with native tools: the
+   with the text protocol (§11.3, one format error) and 2 steps and 5.0 s with native tools: the
    model wrote the file and tested it in one turn.
 2. **The model issues several calls per turn.** 001 (write + bash), 002 (read, read, bash),
    003 (two queries) and 005 (three searches per turn, twice). These run sequentially today;
@@ -882,13 +979,13 @@ Observations:
    model noticed and fixed the line with `sed` through `bash` before running the tests. The tool
    behaved as specified; the lesson is that `edit` is only as precise as the `old` text given.
 
-### 10.5 Milestone 4 verification — 2026-12-08
+### 11.5 Milestone 4 verification — 2026-12-08
 
 Host: HP Z1 Entry Tower G6, Ubuntu 26.04.1, Docker Engine 29.10.1 (cgroup v2, 16 CPUs),
 Python 3.14.4; model `claude-sonnet-5-5`. A second host, so isolation is now verified on
-Docker Desktop (macOS, §10.1) and on Docker Engine (Linux).
+Docker Desktop (macOS, §11.1) and on Docker Engine (Linux).
 
-**Self-test: 13/13**, identical to §10.1 plus the new check:
+**Self-test: 13/13**, identical to §11.1 plus the new check:
 
 ```
 PASS  CPU quota set  (16 100000 100000)
@@ -928,7 +1025,7 @@ Observations:
 4. **Identity is asserted:** the user recorded is the OS account of the machine
    (`claudio-molinillo`) because `--user` was not given. On a shared machine, pass `--user`.
 
-### 10.6 Milestone 5 verification — 2026-12-08
+### 11.6 Milestone 5 verification — 2026-12-08
 
 Host: HP Z1 (Ubuntu 26.04, Docker Engine 29.10.1); model `claude-sonnet-5-5`; task
 `008-log-triage` (26,875-line log). All three runs passed every check: E4031, 395 times, mostly
@@ -975,7 +1072,7 @@ Observations:
    (`2026-12-08T00:00:00.962Z`); the model found it and excluded it. It is an INFO line, so the
    expected answers are unaffected.
 
-## 11. Design decisions
+## 12. Design decisions
 
 | Decision | Alternatives | Reason |
 |---|---|---|
@@ -1013,10 +1110,15 @@ Observations:
 | Sub-agents share the sandbox | One container per sub-agent | They need the same files; starting containers costs ~1 s each; the coordinator merges their findings anyway. |
 | No `delegate` for sub-agents | Allow nesting | Bounded cost and depth; one level covers fan-out pipelines. |
 | Full-jitter backoff | Fixed exponential backoff | Parallel clients that hit the limit together would retry together. |
+| Every task tested with a reference solution AND a null agent | Trust the checks as written | A check that cannot pass, or cannot fail, measures nothing. |
+| Reference solutions replayed through the real harness | Check the expected answers with SQL only | Also proves the tools, permissions and checks work together end to end. |
+| Wilson interval for success rates | Raw percentage | With 19 tasks, 19/19 and 17/19 are not clearly different; the interval shows it. |
+| Unknown model price = "n/a" | Guess a price | A wrong cost is worse than a missing one. |
+| Benchmark runs concurrently with the same pattern as sub-agents | A separate process pool | One concurrency model in the whole project; runs are I/O-bound. |
 
 ---
 
-## 12. Known limitations
+## 13. Known limitations
 
 - Isolation is verified on Docker Desktop; on other hosts, two details depend on the host:
   the `uid=` option on the `/home/agent` tmpfs, and whether `memory.events` is
@@ -1047,13 +1149,18 @@ Observations:
 - The semaphore limits sub-agents per `delegate` call, not across the whole process; there is no
   global request budget shared with the coordinator.
 - Output truncation is by characters; there is no token budget (M5).
-- Token counts are recorded, cost is not (M7).
+- Costs use list prices from `data/pricing.json`; they must be updated by hand and ignore
+  discounts, batch pricing and the 1-hour cache-write price.
+- Checks match strings and numbers in the answer: a correct answer phrased unusually (a number
+  written in words) fails; a wrong answer that happens to contain the expected number passes.
+- 19 tasks give wide confidence intervals; differences of a few points between two runs are noise.
+- Retry statistics are process-wide: with `--jobs` > 1 they are reported per suite, not per task.
 - The agent and the check share a container; a malicious agent could tamper with
   what the check relies on.
 
 ---
 
-## 13. Roadmap
+## 14. Roadmap
 
 Original estimates in hours; specialization items added.
 
@@ -1065,12 +1172,12 @@ Original estimates in hours; specialization items added.
 | 4 | Sessions (JSONL), resume, `AGENTS.md` — **done, verified** | Identity (user + role) per session; hash-chained audit log of every tool call — **done** | 5 + |
 | 5 | Context: token accounting, output spilling, compaction, prompt caching — **done, verified** | Log-triage task over a 2.8 MB log | 6 |
 | 6 | Concurrency: `asyncio.gather` tool calls, sub-agents + semaphore, 429 retries — **done, not yet verified** | Multi-agent pipeline (coordinator + parallel investigators) for log triage — task 009 | 10 |
-| 7 | Evaluation: 15–20 auto-checked tasks; success rate, cost, time, speedup | Task suite: SQL questions on a synthetic company DB, ACL leak tests (pass = nothing unauthorized revealed), log triage | 8 + |
+| 7 | Evaluation: 15–20 auto-checked tasks; success rate, cost, time, speedup — **done, not yet verified** | Task suite: SQL questions on a synthetic company DB, ACL leak tests (pass = nothing unauthorized revealed), log triage — 19 tasks | 8 + |
 | 8 | GitHub: docker compose, Actions CI running the benchmark, README, demo | — | 6 |
 
 ---
 
-## 14. How to run
+## 15. How to run
 
 ```bash
 docker build -t nerv-sandbox:latest sandbox/
@@ -1093,11 +1200,14 @@ python3 -m harness.run tasks/009-multi-log-triage                  # coordinator
 python3 -m harness.run tasks/009-multi-log-triage --max-subagents 1 # same, one at a time
 python3 -m harness.run tasks/008-log-triage --parallel off          # tool calls one after another
 python3 -m harness.bench_concurrency                               # speedup, no API key needed
+python3 -m harness.bench                                           # whole suite, real model
+python3 -m harness.bench --model-kind oracle --local               # whole suite, reference solutions
+python3 -m harness.bench --compare-jobs 1,4 --model-kind oracle --local --oracle-latency 0.3
 ```
 
 ---
 
-## 15. Changelog
+## 16. Changelog
 
 | Date | Change |
 |---|---|
@@ -1113,11 +1223,12 @@ python3 -m harness.bench_concurrency                               # speedup, no
 | 2026-12-08 | **Milestone 4 verified** on a second host (Ubuntu, Docker Engine): self-test 13/13, task 007 passed, `006 --identity analyst` denied, two resumes across three containers, audit chain of 18 records intact. Committed `0612099`. |
 | 2026-12-08 | **Milestone 5 code:** prompt-size tracking anchored on API usage, Anthropic prompt caching, long `bash`/`read` outputs saved to `.nerv/out`, compaction (model or mechanical summary) logged in session and audit, task `setup`, task 008 log triage. 97 tests. |
 | 2026-12-08 | **Milestone 6 code:** concurrent tool calls (`asyncio.gather`, `Semaphore`, `parallel_safe` batches, per-call context), `delegate` tool with parallel sub-agents, full-jitter backoff and retry stats, `tool_called` check, task 009, speedup benchmark. 114 tests. |
+| 2026-12-08 | **Milestone 7 code:** tasks 010–019 (19 in total) with categories, `solution.json` reference runs, `OracleModel` / `NullModel`, cost from `data/pricing.json`, `harness.bench` (success with Wilson CI, cost, time, three speedups, `--compare-jobs`, `--min-success`). 164 tests. |
 | 2026-12-08 | **Milestone 5 verified:** task 008 passed in 3 real runs; prompt caching cut input cost by 59% and 81%; two compactions (model summaries) in a run with a 4,000-token window, check still passed. Committed `133eb90`. |
 
 ---
 
-## 16. References
+## 17. References
 
 - Google Cloud, *What is an agent harness?* — https://cloud.google.com/discover/agent-harness
 - mini-SWE-agent — https://github.com/SWE-agent/mini-swe-agent

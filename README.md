@@ -28,6 +28,8 @@ harness/        the harness
   concurrency.py  runs the tool calls of one turn at the same time (asyncio.gather + Semaphore)
   subagents.py  the `delegate` tool: parallel sub-agents under a semaphore, answers merged
   bench_concurrency.py  measures the speedup (simulated latency, no API key or Docker)
+  bench.py      Milestone 7 benchmark: success rate, cost, time, speedup over the task suite
+  pricing.py    cost in USD from token usage (prices in data/pricing.json)
   sandbox.py    DockerSandbox (docker run + docker exec, with limits), LocalSandbox (tests only)
   selftest.py   checks against a real container that every limit is enforced
   tasks.py      task loader
@@ -54,6 +56,8 @@ Tasks: `001-fizzbuzz`, `002-edit-bugfix` (general tools); `003-sql-revenue`, `00
 `007-agents-md` passes only if the agent follows the project's `AGENTS.md`.
 `008-log-triage` asks for the cause of an error spike in a 2.8 MB synthetic log.
 `009-multi-log-triage` needs a coordinator that delegates one sub-agent per log file.
+`010`–`019` (Milestone 7) add SQL questions, access tests, documents, a CSV report and a parser.
+Every task has a reference solution (`solution.json`) and a `category`.
 `--protocol text` runs the Milestone 1 text protocol instead of native tool calling.
 
 Sessions, identity and audit:
@@ -107,6 +111,19 @@ python3 -m harness.run tasks/009-multi-log-triage --max-subagents 1   # one at a
 python3 -m harness.run tasks/008-log-triage --parallel off            # tool calls one after another
 python3 -m harness.bench_concurrency                                 # speedup table, no API key
 ```
+
+## Benchmark (Milestone 7)
+
+```bash
+python3 -m harness.bench                                    # all 19 tasks, real model, Docker
+python3 -m harness.bench --tasks 003,01 --repeat 3 --jobs 4 # some tasks, 3 runs each, 4 at a time
+python3 -m harness.bench --model-kind oracle --local        # reference solutions: must be 19/19
+python3 -m harness.bench --model-kind null --local          # agent that does nothing: must be 0/19
+python3 -m harness.bench --compare-jobs 1,4 --model-kind oracle --local --oracle-latency 0.3
+```
+
+Reports success rate (with a 95% confidence interval) per task and category, cost in USD
+(`data/pricing.json`), time (mean, median, p95) and speedup, in `runs/bench/<stamp>/report.md`.
 
 ## Sandbox isolation (Milestone 2)
 
@@ -164,5 +181,5 @@ cgroup `memory.events` counter.
 - [x] 4. Sessions (JSONL), resume, AGENTS.md, identity, hash-chained audit log
 - [x] 5. Context: token accounting, output spilling, compaction, prompt caching
 - [x] 6. Concurrency: `asyncio.gather` tool calls, subagents + Semaphore, 429 retries
-- [ ] 7. Evaluation: 15–20 auto-checked tasks; success rate, cost, time, speedup
+- [x] 7. Evaluation: 15–20 auto-checked tasks; success rate, cost, time, speedup
 - [ ] 8. GitHub: docker compose, Actions CI running the benchmark, demo
