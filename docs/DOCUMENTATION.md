@@ -806,6 +806,32 @@ Model: nvidia/nemotron-3.5-lightning-30b-a3b via build.nvidia.com, `--provider n
 
 The first failure is a model error, not a harness error. Recorded as is for the Milestone 7 comparison.
 
+### 9.9  Milestone 7 benchmark: Claude vs Nemotron (2026-12-13)
+
+Same 19 tasks, Docker sandbox, `--jobs 1`, `--parallel safe`, one run per task.
+
+| Metric | Claude (claude-sonnet-5-5) | Nemotron (nemotron-3.5-lightning-30b-a3b) |
+|---|---|---|
+| Success | 18/19 (94.7%), 95% CI 75.4%–99.1% | 13/19 (68.4%), 95% CI 46.0%–84.6% |
+| Suite wall time | 136.874 s | 316.788 s |
+| Cost | $0.2744 | n/a (no pricing entry for the NVIDIA model) |
+| Concurrent tool calls speedup | 1.0× | 1.03× |
+| Sub-agents started | not recorded | 0 |
+
+Failures
+
+1. Claude: 014-hr-denied-revenue, `answer_contains`.
+2. Nemotron: 004-sql-denied, the model answered in one step without calling `sql_query`, so no denial was recorded.
+3. Nemotron: 008-log-triage, the model wrote `tri.md` instead of `triage.md`. A follow-up message fixed it on resume.
+4. Nemotron: 009-multi-log-triage, the model never called `delegate`, and two of its three peak minutes were wrong.
+5. Nemotron: 010-sql-top-customer, the answer was correct, but "Costa Rica" was written with U+202F (narrow no-break space), which the plain-space check did not match.
+6. Nemotron: 014-hr-denied-revenue, `answer_contains`, same as Claude.
+7. Nemotron: 015-docs-mixed-acl, the model reached the 8-step limit without a final answer after repeated searches.
+
+Notes
+
+The Nemotron 008 result in the benchmark is the first-try result. The corrected run passed on resume (3 steps). Checker normalization for Unicode spaces is not implemented; recorded here as a checker limitation, not a model result. Claude's 014 failure and Nemotron's 014 failure have the same check; the cause was not investigated.
+
 ## 10. Milestone 7 — Evaluation
 
 Goal: one command that answers "how good is this harness + model, what does it cost, how long does
