@@ -794,6 +794,18 @@ validation; task 009 end to end with a coordinator and three sub-agents; the `to
 `backoff` honours `retry-after` and is random within bounds; `_post_json` retries 429/529 and
 then gives up with a clear error.
 
+### 9.8 NVIDIA provider verification (2026-12-13)
+
+Model: nvidia/nemotron-3.5-lightning-30b-a3b via build.nvidia.com, `--provider nvidia`, streaming on, thinking on (reasoning_budget 16384, temperature 1.0, top_p 0.95).
+
+| Task | Result | Steps | Time | Tokens in / out | Notes |
+|------|--------|-------|------|-----------------|-------|
+| 006-sql-hr | PASSED | 2 | 2.7 s | 1248 / 195 | Answer $112,454.55 matches the expected value. Reasoning trace recorded (394 chars), not sent back. |
+| 008-log-triage (first run) | check FAILED | 12 | not recorded | not recorded | Answer correct (E4031, 395, payments, 14:12). The model wrote `tri.md` instead of `triage.md`; the file check failed. |
+| 008-log-triage (resume with correction) | PASSED | 3 | 8.1 s | 49724 / 651 | Follow-up message asked for `triage.md`; all checks passed. |
+
+The first failure is a model error, not a harness error. Recorded as is for the Milestone 7 comparison.
+
 ## 10. Milestone 7 — Evaluation
 
 Goal: one command that answers "how good is this harness + model, what does it cost, how long does
