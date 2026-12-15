@@ -1,0 +1,41 @@
+# Milestone 8: GitHub runs this on every push and pull request.
+# No API key needed: the benchmark uses the oracle (the reference solutions), so it costs $0.
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:        # adds a "Run workflow" button in the Actions tab
+
+jobs:
+  tests:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest
+      - run: python -m pytest -q
+
+  bench:
+    name: Sandbox self-test + oracle benchmark (Docker)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the sandbox image
+        run: docker build -t nerv-sandbox:latest sandbox/
+      - name: Isolation self-test (no network, memory, CPU, pids, timeouts)
+        run: python -m harness.selftest
+      - name: Benchmark, 19 tasks with the oracle (fails below 100%)
+        run: python -m harness.bench --model-kind oracle --jobs 4 --min-success 1.0 --out runs/bench
+      - name: Keep the report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-report
+          path: runs/bench/
