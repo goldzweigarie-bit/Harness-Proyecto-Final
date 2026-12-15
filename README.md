@@ -49,6 +49,14 @@ runs/           sessions and audit.jsonl (git-ignored)
 
 ## Quick start
 
+### Demo
+
+`./demo.sh` (or `make demo`) shows the harness in 5 steps in about a minute:
+sandbox self-test, an agent answering a SQL question, HR being denied sales data (with the
+audit log), the concurrency speedup, and the 19-task benchmark. It pauses before each step;
+`--no-pause` runs straight through. With `NVIDIA_API_KEY` or `ANTHROPIC_API_KEY` set, steps 2–3
+use that model; without a key they replay the reference solution, so the demo also works offline.
+
 ### With Docker only (docker compose)
 
 Nothing else to install. Put your API key in `.env` (copy `.env.example`) for real models.
