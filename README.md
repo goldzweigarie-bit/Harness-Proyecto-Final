@@ -1,6 +1,10 @@
 # NERV — an agent harness from scratch
 
+🇬🇧 **English** | 🇲🇽 [Español](README.es.md)
+
 [![CI](https://github.com/goldzweigarie-bit/Harness-Proyecto-Final/actions/workflows/ci.yml/badge.svg)](https://github.com/goldzweigarie-bit/Harness-Proyecto-Final/actions/workflows/ci.yml)
+
+🌐 **Interactive project page:** https://goldzweigarie-bit.github.io/Harness-Proyecto-Final/
 
 Final project for *Cómputo y concurrencia*. A coding-agent harness written from
 scratch in Python (standard library only): an LLM loop, a Docker sandbox, and —
