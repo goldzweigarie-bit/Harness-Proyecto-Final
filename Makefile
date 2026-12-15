@@ -1,4 +1,4 @@
-.PHONY: image test selftest run
+.PHONY: image test selftest run demo
 
 image:
 	docker build -t nerv-sandbox:latest sandbox/
@@ -11,3 +11,6 @@ selftest: image
 
 run: image
 	python3 -m harness.run tasks/001-fizzbuzz
+
+demo: image
+	./demo.sh

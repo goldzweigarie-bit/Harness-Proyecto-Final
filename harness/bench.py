@@ -312,7 +312,7 @@ def main(argv=None) -> int:
     ap.add_argument("--tasks", help="comma-separated id prefixes, e.g. 003,01 (default: all)")
     ap.add_argument("--model-kind", choices=MODEL_KINDS, default="api",
                     help="api = real model (default); oracle = reference solutions; null = does nothing")
-    ap.add_argument("--provider", default="anthropic", choices=["anthropic", "openai", "ollama"])
+    ap.add_argument("--provider", default="anthropic", choices=["anthropic", "openai", "ollama", "nvidia"])
     ap.add_argument("--model", default=None)
     ap.add_argument("--repeat", type=int, default=1, help="runs per task")
     ap.add_argument("--jobs", type=int, default=1, help="tasks running at the same time")

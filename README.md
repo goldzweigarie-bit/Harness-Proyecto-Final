@@ -1,5 +1,7 @@
 # NERV — an agent harness from scratch
 
+[![CI](https://github.com/goldzweigarie-bit/Harness-Proyecto-Final/actions/workflows/ci.yml/badge.svg)](https://github.com/goldzweigarie-bit/Harness-Proyecto-Final/actions/workflows/ci.yml)
+
 Final project for *Cómputo y concurrencia*. A coding-agent harness written from
 scratch in Python (standard library only): an LLM loop, a Docker sandbox, and —
 in later milestones — native tool calling, sessions, context compaction,
@@ -37,12 +39,40 @@ harness/        the harness
 data/           policy.json (identities), docs/ (documents with access lists), AGENTS.md (company rules),
                 company.db (generated)
 sandbox/        Dockerfile for the image commands run in
+Dockerfile      image of the harness itself (for docker compose)
+compose.yaml    runs the harness in a container; it starts sandboxes through the Docker socket
+.github/workflows/ci.yml  CI: tests, sandbox self-test, oracle benchmark, compose
 tasks/          one directory per task: task.json (+ optional files/)
 tests/          pytest, no network or Docker needed
 runs/           sessions and audit.jsonl (git-ignored)
 ```
 
 ## Quick start
+
+### Demo
+
+`./demo.sh` (or `make demo`) shows the harness in 5 steps in about a minute:
+sandbox self-test, an agent answering a SQL question, HR being denied sales data (with the
+audit log), the concurrency speedup, and the 19-task benchmark. It pauses before each step;
+`--no-pause` runs straight through. With `NVIDIA_API_KEY` or `ANTHROPIC_API_KEY` set, steps 2–3
+use that model; without a key they replay the reference solution, so the demo also works offline.
+
+### With Docker only (docker compose)
+
+Nothing else to install. Put your API key in `.env` (copy `.env.example`) for real models.
+
+```bash
+docker compose run --rm nerv                                          # sandbox isolation self-test
+docker compose run --rm nerv harness.bench --model-kind oracle        # all 19 tasks, no API key
+docker compose run --rm nerv harness.run tasks/003-sql-revenue        # one task, real model
+docker compose run --rm nerv harness.bench --provider nvidia          # benchmark with Nemotron
+```
+
+The harness container gets the host's Docker socket so it can start one sandbox per task next
+to it. Only the harness (our code) has that access; the sandboxes, where the model's commands
+run, do not. Results are written to `./runs`.
+
+### With Python 3.10+
 
 ```bash
 docker build -t nerv-sandbox:latest sandbox/
@@ -129,6 +159,22 @@ python3 -m harness.bench --compare-jobs 1,4 --model-kind oracle --local --oracle
 Reports success rate (with a 95% confidence interval) per task and category, cost in USD
 (`data/pricing.json`), time (mean, median, p95) and speedup, in `runs/bench/<stamp>/report.md`.
 
+### Results (2026-12-13)
+
+Same 19 tasks, Docker sandbox, one run per task, `--jobs 1`.
+
+| | Claude Sonnet 5.5 | Nemotron 3.5 Lightning (NVIDIA) |
+|---|---|---|
+| Success | **18/19 (94.7%)**, 95% CI 75.4%–99.1% | 13/19 (68.4%), 95% CI 46.0%–84.6% |
+| Suite time | 137 s | 317 s |
+| Cost | $0.27 | n/a (no price in `data/pricing.json`) |
+
+Measured before the fix to task 014's check, which both models failed only on the wording check (`answer_contains`); the leak checks passed.
+Failures and details: [`docs/DOCUMENTATION.md`](docs/DOCUMENTATION.md), section 9.9.
+
+CI runs the benchmark with the oracle on every push (must be 19/19), so a broken task or
+harness change shows up as a red build.
+
 ## Sandbox isolation (Milestone 2)
 
 Each episode gets one container started with:
@@ -186,4 +232,4 @@ cgroup `memory.events` counter.
 - [x] 5. Context: token accounting, output spilling, compaction, prompt caching
 - [x] 6. Concurrency: `asyncio.gather` tool calls, subagents + Semaphore, 429 retries
 - [x] 7. Evaluation: 15–20 auto-checked tasks; success rate, cost, time, speedup
-- [ ] 8. GitHub: docker compose, Actions CI running the benchmark, demo
+- [x] 8. GitHub: docker compose, Actions CI running the benchmark, demo

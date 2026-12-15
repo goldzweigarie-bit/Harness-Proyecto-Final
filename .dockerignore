@@ -1,0 +1,10 @@
+# Never bake secrets or local state into the image.
+.env
+.git
+.github
+.venv
+runs
+**/__pycache__
+.pytest_cache
+data/company.db
+CLAUDE.md

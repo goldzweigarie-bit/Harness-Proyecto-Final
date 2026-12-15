@@ -1,0 +1,33 @@
+# Milestone 8: run everything with Docker only (no Python needed on the host).
+#
+#   docker compose run --rm nerv                                          # isolation self-test
+#   docker compose run --rm nerv harness.bench --model-kind oracle        # 19 tasks, no API key
+#   docker compose run --rm nerv harness.run tasks/003-sql-revenue        # real model (key in .env)
+#   docker compose run --rm nerv harness.bench --provider nvidia          # benchmark with Nemotron
+#
+# API keys are read from .env (copy .env.example). Results land in ./runs on the host.
+
+services:
+  # Builds the sandbox image the agent's commands run in, then exits.
+  sandbox:
+    build: ./sandbox
+    image: nerv-sandbox:latest
+    command: ["true"]
+
+  # The harness. It starts one sandbox container per task through the host's Docker socket.
+  # The socket gives full control of Docker, so only the harness (our code) gets it;
+  # the sandboxes, where the model's commands run, never do.
+  nerv:
+    build: .
+    image: nerv-harness:latest
+    depends_on:
+      sandbox:
+        condition: service_completed_successfully
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./runs:/app/runs
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      USER: ${USER:-compose}
