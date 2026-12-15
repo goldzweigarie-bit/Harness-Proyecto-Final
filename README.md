@@ -232,4 +232,4 @@ cgroup `memory.events` counter.
 - [x] 5. Context: token accounting, output spilling, compaction, prompt caching
 - [x] 6. Concurrency: `asyncio.gather` tool calls, subagents + Semaphore, 429 retries
 - [x] 7. Evaluation: 15–20 auto-checked tasks; success rate, cost, time, speedup
-- [ ] 8. GitHub: docker compose, Actions CI running the benchmark, demo
+- [x] 8. GitHub: docker compose, Actions CI running the benchmark, demo
