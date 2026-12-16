@@ -1,1 +1,1 @@
-"""NERV: an agent harness built from scratch (Cómputo y concurrencia, final project)."""
+"""NERV: an agent harness built from scratch (Proyecto Final Fuentes de Datos, ITAM)."""
