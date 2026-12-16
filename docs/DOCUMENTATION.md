@@ -3,7 +3,7 @@
 **English** | [Español](DOCUMENTACION.md)
 
 A coding-agent harness written from scratch in Python, specialized for **enterprise
-data and operations**. Final project for *Cómputo y concurrencia*.
+data and operations**. *Proyecto Final Fuentes de Datos* (ITAM, Fall 2026).
 
 This file records what has been built, why each decision was made, how it was
 verified, and what is still open. It is updated at the end of every milestone.

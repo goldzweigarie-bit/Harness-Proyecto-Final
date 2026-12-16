@@ -3,7 +3,7 @@
 [English](DOCUMENTATION.md) | **Español**
 
 Un harness para agentes de programación escrito desde cero en Python, especializado en **datos
-y operaciones empresariales**. Proyecto final de *Cómputo y concurrencia*.
+y operaciones empresariales**. *Proyecto Final Fuentes de Datos* (ITAM, otoño 2026).
 
 Este archivo registra lo que se ha construido, por qué se tomó cada decisión, cómo se
 verificó y qué sigue pendiente. Se actualiza al final de cada milestone.

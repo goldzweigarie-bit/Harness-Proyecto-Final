@@ -6,7 +6,7 @@
 
 **Página interactiva del proyecto:** https://goldzweigarie-bit.github.io/Harness-Proyecto-Final/
 
-Proyecto final de *Cómputo y concurrencia*. Un harness para agentes de programación escrito desde
+*Proyecto Final Fuentes de Datos* (ITAM, otoño 2026). Un harness para agentes de programación escrito desde
 cero en Python (solo la biblioteca estándar): un loop con un LLM, un sandbox de Docker y —
 en milestones posteriores — tool calling nativo, sesiones, compactación del contexto,
 llamadas a herramientas concurrentes / subagentes en paralelo y un benchmark automático.
