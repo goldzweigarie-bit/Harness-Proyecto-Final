@@ -1,10 +1,10 @@
 # NERV — an agent harness from scratch
 
-🇬🇧 **English** | 🇲🇽 [Español](README.es.md)
+**English** | [Español](README.es.md)
 
 [![CI](https://github.com/goldzweigarie-bit/Harness-Proyecto-Final/actions/workflows/ci.yml/badge.svg)](https://github.com/goldzweigarie-bit/Harness-Proyecto-Final/actions/workflows/ci.yml)
 
-🌐 **Interactive project page:** https://goldzweigarie-bit.github.io/Harness-Proyecto-Final/
+**Interactive project page:** https://goldzweigarie-bit.github.io/Harness-Proyecto-Final/
 
 Final project for *Cómputo y concurrencia*. A coding-agent harness written from
 scratch in Python (standard library only): an LLM loop, a Docker sandbox, and —
@@ -237,3 +237,7 @@ cgroup `memory.events` counter.
 - [x] 6. Concurrency: `asyncio.gather` tool calls, subagents + Semaphore, 429 retries
 - [x] 7. Evaluation: 15–20 auto-checked tasks; success rate, cost, time, speedup
 - [x] 8. GitHub: docker compose, Actions CI running the benchmark, demo
+
+## License
+
+[MIT](LICENSE) · [Spanish translation](LICENSE.es.md)

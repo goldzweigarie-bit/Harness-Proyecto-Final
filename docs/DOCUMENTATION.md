@@ -1,6 +1,6 @@
 # NERV — Project documentation
 
-🇬🇧 **English** | 🇲🇽 [Español](DOCUMENTACION.md)
+**English** | [Español](DOCUMENTACION.md)
 
 A coding-agent harness written from scratch in Python, specialized for **enterprise
 data and operations**. Final project for *Cómputo y concurrencia*.
