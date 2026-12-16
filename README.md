@@ -6,7 +6,7 @@
 
 **Interactive project page:** https://goldzweigarie-bit.github.io/Harness-Proyecto-Final/
 
-Final project for *Cómputo y concurrencia*. A coding-agent harness written from
+*Proyecto Final Fuentes de Datos* (ITAM, Fall 2026). A coding-agent harness written from
 scratch in Python (standard library only): an LLM loop, a Docker sandbox, and —
 in later milestones — native tool calling, sessions, context compaction,
 concurrent tool calls / parallel subagents, and an automatic benchmark.
