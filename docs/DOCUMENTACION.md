@@ -8,7 +8,7 @@ y operaciones empresariales**. *Proyecto Final Fuentes de Datos* (ITAM, otoño 2
 Este archivo registra lo que se ha construido, por qué se tomó cada decisión, cómo se
 verificó y qué sigue pendiente. Se actualiza al final de cada milestone.
 
-**Autor:** Arié Goldzweig
+**Autores:** Arié Goldzweig, Regina Quevedo
 
 ---
 
